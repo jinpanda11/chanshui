@@ -94,6 +94,37 @@ const emptyCapture: CaptureForm = {
   timeout: 180,
 };
 
+type SponsorDraft = {
+  id: string;
+  name: string;
+  text: string;
+  url: string;
+  image_url: string;
+  enabled: boolean;
+};
+
+const emptySponsor: SponsorDraft = {
+  id: "",
+  name: "",
+  text: "",
+  url: "",
+  image_url: "",
+  enabled: true,
+};
+
+function toSponsorDraft(value: unknown): SponsorDraft {
+  const raw = (value ?? {}) as Record<string, unknown>;
+  return {
+    id: typeof raw.id === "string" ? raw.id : "",
+    name: typeof raw.name === "string" ? raw.name : "",
+    text: typeof raw.text === "string" ? raw.text : "",
+    url: typeof raw.url === "string" ? raw.url : "",
+    image_url: typeof raw.image_url === "string" ? raw.image_url : "",
+    enabled: raw.enabled !== false,
+  };
+}
+
+
 const captureLabels: Record<string, string> = {
   running: "采集中",
   validating: "校验归因",
@@ -429,7 +460,11 @@ export default function AdminPage() {
   const [showCaptureKey, setShowCaptureKey] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
-  const [tab, setTab] = useState<"feedback" | "fingerprint">("feedback");
+  const [tab, setTab] = useState<"feedback" | "sponsors" | "fingerprint">("feedback");
+  const [sponsors, setSponsors] = useState<SponsorDraft[]>([]);
+  const [sponsorError, setSponsorError] = useState("");
+  const [sponsorBusy, setSponsorBusy] = useState(false);
+  const [sponsorSaved, setSponsorSaved] = useState(false);
 
   function setAuth(next: AuthState) {
     authStateRef.current = next;
@@ -446,6 +481,9 @@ export default function AdminPage() {
     setCaptureModels([]);
     setCaptureError("");
     setRefError("");
+    setSponsors([]);
+    setSponsorError("");
+    setSponsorSaved(false);
   }
 
   function applyModelChange(nextModel: string) {
@@ -457,8 +495,13 @@ export default function AdminPage() {
   }
 
   async function load(signal?: AbortSignal) {
-    const [feedback, fingerprints] = await Promise.all([
+    const [feedback, sponsorRes, fingerprints] = await Promise.all([
       fetch("/api/admin/feedback", {
+        cache: "no-store",
+        credentials: "same-origin",
+        signal,
+      }),
+      fetch("/api/admin/sponsors", {
         cache: "no-store",
         credentials: "same-origin",
         signal,
@@ -470,7 +513,7 @@ export default function AdminPage() {
       }),
     ]);
 
-    if (feedback.status === 404 || fingerprints.status === 404) {
+    if (feedback.status === 404 || sponsorRes.status === 404 || fingerprints.status === 404) {
       clearSessionData();
       setError("");
       setAuth("disabled");
@@ -499,6 +542,29 @@ export default function AdminPage() {
     setItems(Array.isArray(data.items) ? data.items : []);
     setError("");
 
+    if (sponsorRes.status === 401) {
+      clearSessionData();
+      setError(tr("管理员会话已失效，请重新登录。"));
+      setAuth("unauthenticated");
+      return;
+    }
+
+    if (!sponsorRes.ok) {
+      const sponsorErr = await sponsorRes.json().catch(() => ({}));
+      setSponsorError(
+        (typeof sponsorErr?.error === "string" && sponsorErr.error) ||
+          tr("赞助商读取失败"),
+      );
+    } else {
+      const sponsorData = await sponsorRes.json().catch(() => ({}));
+      setSponsorError("");
+      setSponsors(
+        Array.isArray(sponsorData.items)
+          ? sponsorData.items.map(toSponsorDraft)
+          : [],
+      );
+    }
+
     if (fingerprints.status === 401) {
       clearSessionData();
       setError(tr("管理员会话已失效，请重新登录。"));
@@ -521,6 +587,85 @@ export default function AdminPage() {
     setRefs(Array.isArray(fp.items) ? fp.items : []);
     setCapture(fp.capture ?? null);
     setAuth("authenticated");
+  }
+
+  function addSponsor() {
+    if (sponsors.length >= 20) return;
+    const id =
+      typeof crypto !== "undefined" && "randomUUID" in crypto
+        ? crypto.randomUUID()
+        : `sp-local-${Date.now()}`;
+    setSponsors((prev) => [...prev, { ...emptySponsor, id }]);
+    setSponsorSaved(false);
+  }
+
+  function updateSponsor(index: number, patch: Partial<SponsorDraft>) {
+    setSponsors((prev) =>
+      prev.map((sp, i) => (i === index ? { ...sp, ...patch } : sp)),
+    );
+    setSponsorSaved(false);
+  }
+
+  function moveSponsor(index: number, delta: number) {
+    setSponsors((prev) => {
+      const target = index + delta;
+      if (target < 0 || target >= prev.length) return prev;
+      const next = [...prev];
+      [next[index], next[target]] = [next[target], next[index]];
+      return next;
+    });
+    setSponsorSaved(false);
+  }
+
+  function removeSponsor(index: number) {
+    setSponsors((prev) => prev.filter((_, i) => i !== index));
+    setSponsorSaved(false);
+  }
+
+  async function saveSponsors() {
+    if (sponsorBusy) return;
+    setSponsorBusy(true);
+    setSponsorError("");
+    setSponsorSaved(false);
+    try {
+      const res = await fetch("/api/admin/sponsors", {
+        method: "PUT",
+        credentials: "same-origin",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          items: sponsors.map((sp) => ({
+            id: sp.id,
+            name: sp.name,
+            text: sp.text,
+            url: sp.url.trim(),
+            image_url: sp.image_url.trim(),
+            enabled: sp.enabled,
+          })),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        clearSessionData();
+        setAuth("unauthenticated");
+        setSponsorError(tr("管理员会话已失效，请重新登录。"));
+        return;
+      }
+      if (!res.ok) {
+        setSponsorError(
+          (typeof data?.error === "string" && data.error) || tr("保存失败"),
+        );
+        return;
+      }
+      setSponsors(
+        Array.isArray(data.items) ? data.items.map(toSponsorDraft) : sponsors,
+      );
+      setSponsorSaved(true);
+      window.setTimeout(() => setSponsorSaved(false), 2500);
+    } catch {
+      setSponsorError(tr("网络连接中断或超时，请稍后重试"));
+    } finally {
+      setSponsorBusy(false);
+    }
   }
 
   useEffect(() => {
@@ -934,9 +1079,9 @@ export default function AdminPage() {
   }
 
   function handleTabKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
-    const order: Array<"feedback" | "fingerprint"> = ["feedback", "fingerprint"];
+    const order: Array<"feedback" | "sponsors" | "fingerprint"> = ["feedback", "sponsors", "fingerprint"];
     const idx = order.indexOf(tab);
-    let nextTab: "feedback" | "fingerprint" | null = null;
+    let nextTab: "feedback" | "sponsors" | "fingerprint" | null = null;
     if (event.key === "ArrowRight") nextTab = order[(idx + 1) % order.length];
     else if (event.key === "ArrowLeft")
       nextTab = order[(idx - 1 + order.length) % order.length];
@@ -1120,6 +1265,19 @@ export default function AdminPage() {
               <span className="is-pill">{items ? items.length : 0}</span>
             </button>
             <button
+              id="admin-tab-sponsors"
+              type="button"
+              role="tab"
+              aria-selected={tab === "sponsors"}
+              aria-controls="admin-panel-sponsors"
+              tabIndex={tab === "sponsors" ? 0 : -1}
+              className={tab === "sponsors" ? "active" : ""}
+              onClick={() => setTab("sponsors")}
+            >
+              {tr("赞助商")}
+              <span className="is-pill">{sponsors.length}</span>
+            </button>
+            <button
               id="admin-tab-fingerprint"
               type="button"
               role="tab"
@@ -1196,6 +1354,166 @@ export default function AdminPage() {
                       </header>
                       <p className="admin-contact">{item.contact}</p>
                       <p>{item.message}</p>
+                    </article>
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
+
+          {tab === "sponsors" && (
+            <section
+              className="admin-card"
+              role="tabpanel"
+              id="admin-panel-sponsors"
+              aria-labelledby="admin-tab-sponsors"
+            >
+              <div className="admin-card-head">
+                <div>
+                  <h2>{tr("首页赞助商")}</h2>
+                  <p>{tr("按顺序展示在首页检测区下方；关闭开关的条目不会公开。")}</p>
+                </div>
+                <div className="admin-actions">
+                  <button
+                    className="admin-button ghost"
+                    type="button"
+                    onClick={addSponsor}
+                    disabled={sponsorBusy || sponsors.length >= 20}
+                  >
+                    {tr("添加赞助商")}
+                  </button>
+                  <button
+                    className="admin-button primary"
+                    type="button"
+                    onClick={() => void saveSponsors()}
+                    disabled={sponsorBusy}
+                  >
+                    {sponsorBusy
+                      ? tr("保存中…")
+                      : sponsorSaved
+                        ? tr("已保存")
+                        : tr("保存")}
+                  </button>
+                </div>
+              </div>
+              {sponsorError && (
+                <div className="error-box" role="alert">
+                  {sponsorError}
+                </div>
+              )}
+              {sponsors.length === 0 ? (
+                <div className="admin-empty">
+                  <Icon name="feedback" width="22" height="22" />
+                  <b>{tr("还没有赞助商")}</b>
+                  <span>{tr("添加后会在首页展示。")}</span>
+                </div>
+              ) : (
+                <div className="admin-sponsor-list">
+                  {sponsors.map((sp, index) => (
+                    <article
+                      className="admin-sponsor-item"
+                      key={`${sp.id}-${index}`}
+                    >
+                      <div className="admin-sponsor-head">
+                        <span className="admin-sponsor-index is-pill">
+                          {index + 1}
+                        </span>
+                        <label className="admin-sponsor-enabled">
+                          <input
+                            type="checkbox"
+                            checked={sp.enabled}
+                            onChange={(e) =>
+                              updateSponsor(index, {
+                                enabled: e.target.checked,
+                              })
+                            }
+                          />
+                          <span>{tr("在首页显示")}</span>
+                        </label>
+                        <div className="admin-sponsor-actions">
+                          <button
+                            className="admin-button ghost mini"
+                            type="button"
+                            onClick={() => moveSponsor(index, -1)}
+                            disabled={index === 0}
+                          >
+                            {tr("上移")}
+                          </button>
+                          <button
+                            className="admin-button ghost mini"
+                            type="button"
+                            onClick={() => moveSponsor(index, 1)}
+                            disabled={index === sponsors.length - 1}
+                          >
+                            {tr("下移")}
+                          </button>
+                          <button
+                            className="admin-button danger mini"
+                            type="button"
+                            onClick={() => removeSponsor(index)}
+                          >
+                            {tr("删除")}
+                          </button>
+                        </div>
+                      </div>
+                      <div className="admin-sponsor-grid">
+                        <div className="field">
+                          <label htmlFor={`sponsor-name-${index}`}>
+                            {tr("名称")}
+                          </label>
+                          <input
+                            id={`sponsor-name-${index}`}
+                            value={sp.name}
+                            maxLength={80}
+                            placeholder={tr("例如：某某云")}
+                            onChange={(e) =>
+                              updateSponsor(index, { name: e.target.value })
+                            }
+                          />
+                        </div>
+                        <div className="field">
+                          <label htmlFor={`sponsor-text-${index}`}>
+                            {tr("横幅文字")}
+                          </label>
+                          <input
+                            id={`sponsor-text-${index}`}
+                            value={sp.text}
+                            maxLength={300}
+                            placeholder={tr("例如：新用户注册送 $5，全场八折")}
+                            onChange={(e) =>
+                              updateSponsor(index, { text: e.target.value })
+                            }
+                          />
+                        </div>
+                        <div className="field">
+                          <label htmlFor={`sponsor-url-${index}`}>
+                            {tr("跳转链接（可选）")}
+                          </label>
+                          <input
+                            id={`sponsor-url-${index}`}
+                            value={sp.url}
+                            placeholder="https://..."
+                            onChange={(e) =>
+                              updateSponsor(index, { url: e.target.value })
+                            }
+                          />
+                        </div>
+                        <div className="field">
+                          <label htmlFor={`sponsor-image-${index}`}>
+                            {tr("Logo 图片地址（可选）")}
+                          </label>
+                          <input
+                            id={`sponsor-image-${index}`}
+                            value={sp.image_url}
+                            placeholder="https://.../logo.png"
+                            onChange={(e) =>
+                              updateSponsor(index, {
+                                image_url: e.target.value,
+                              })
+                            }
+                          />
+                        </div>
+                      </div>
                     </article>
                   ))}
                 </div>

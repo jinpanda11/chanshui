@@ -5,7 +5,7 @@ import { useI18n } from "@/lib/i18n";
 import { reportPath, modelFamily } from "@/lib/report-view";
 import { estimateAuditTokens, formatTokenRange } from "@/lib/token-usage";
 import { loadKey, saveKey, clearKey } from "@/lib/keyvault";
-import { startDetect, getBankStats, getModels, ask, BankStats, Metrics } from "@/lib/api";
+import { startDetect, getBankStats, getModels, getSponsors, ask, BankStats, Metrics, Sponsor } from "@/lib/api";
 import { saveJobControl } from "@/lib/job-controls";
 import AuditHero from "@/components/AuditHero";
 import Hint from "@/components/Hint";
@@ -25,6 +25,7 @@ export default function DetectPage() {
     "auto" | "chat" | "anthropic" | "openai"
   >("auto");
   const [stats, setStats] = useState<BankStats | null>(null);
+  const [sponsors, setSponsors] = useState<Sponsor[]>([]);
   const [models, setModels] = useState<string[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -103,6 +104,15 @@ export default function DetectPage() {
       alive.current = false;
       statsAbort?.abort();
     };
+  }, []);
+  useEffect(() => {
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    getSponsors(ctrl?.signal)
+      .then((list) => setSponsors(list))
+      .catch(() => {
+        // 赞助商是展示增强项，加载失败不影响检测主流程。
+      });
+    return () => ctrl?.abort();
   }, []);
   const settings = () => ({
     base_url: baseUrl.trim(),
@@ -582,6 +592,49 @@ export default function DetectPage() {
         </div>
       </section>
       </div>
+      {sponsors.length > 0 && (
+        <section className="sponsor-strip" aria-label={tr("赞助商")}>
+          <div className="sponsor-strip-head">
+            <span className="sponsor-strip-kicker">{tr("赞助商")}</span>
+            <span className="sponsor-strip-note">{tr("感谢以下伙伴对本项目的支持")}</span>
+          </div>
+          <div className="sponsor-strip-list">
+            {sponsors.map((sp) => {
+              const body = (
+                <>
+                  {sp.image_url ? (
+                    <img
+                      src={sp.image_url}
+                      alt=""
+                      loading="lazy"
+                      referrerPolicy="no-referrer"
+                    />
+                  ) : null}
+                  <span className="sponsor-copy">
+                    <b>{sp.name}</b>
+                    {sp.text ? <small>{sp.text}</small> : null}
+                  </span>
+                </>
+              );
+              return sp.url ? (
+                <a
+                  key={sp.id}
+                  className="sponsor-card"
+                  href={sp.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  {body}
+                </a>
+              ) : (
+                <div key={sp.id} className="sponsor-card">
+                  {body}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
       <details className="ask-panel">
         <summary>{tr("单问单答")}</summary>
         <div className="advanced-grid">

@@ -771,3 +771,18 @@ export const submitFeedback = (data: {
   contact: string;
   message: string;
 }) => request<{ id: string; message: string }>("/api/feedback", data);
+
+export interface Sponsor {
+  id: string;
+  name: string;
+  text: string;
+  url?: string;
+  image_url?: string;
+  enabled: boolean;
+}
+
+export const getSponsors = (signal?: AbortSignal) =>
+  request<{ items: Sponsor[] }>("/api/sponsors", undefined, undefined, signal).then(
+    (data) => (Array.isArray(data.items) ? data.items : []),
+  );
+

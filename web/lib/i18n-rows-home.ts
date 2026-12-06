@@ -255,4 +255,20 @@ export const homeRows: [string, string, string, string, string, string][] = [
     "웹 {web}회 · API {api}회 포함",
     "Включая веб: {web} · API: {api}",
   ],
+  [
+    "赞助商",
+    "Sponsors",
+    "贊助商",
+    "スポンサー",
+    "스폰서",
+    "Спонсоры",
+  ],
+  [
+    "感谢以下伙伴对本项目的支持",
+    "Thanks to these partners for supporting the project",
+    "感謝以下夥伴對本項目的支持",
+    "以下のパートナーの支援に感謝します",
+    "프로젝트를 후원해 주신 파트너들께 감사합니다",
+    "Спасибо партнёрам за поддержку проекта",
+  ],
 ];

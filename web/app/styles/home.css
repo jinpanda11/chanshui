@@ -601,3 +601,85 @@
     corner-shape: round;
   }
 }
+
+/* ---- 10. Sponsor Strip ---- */
+.sponsor-strip {
+  margin: 0 0 16px;
+  padding: 14px 16px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-card);
+  background: var(--card);
+}
+.sponsor-strip-head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-bottom: 10px;
+}
+.sponsor-strip-kicker {
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.12em;
+  color: var(--accent);
+  text-transform: uppercase;
+}
+.sponsor-strip-note {
+  font-size: 12px;
+  color: var(--muted);
+}
+.sponsor-strip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.sponsor-card {
+  display: flex;
+  flex: 1 1 250px;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-ctrl);
+  background: var(--card);
+  color: var(--ink);
+  text-decoration: none;
+  transition: border-color var(--t-fast) ease, background var(--t-fast) ease, transform var(--t-fast) ease;
+}
+a.sponsor-card:hover {
+  border-color: var(--accent);
+  background: var(--accent-light);
+  transform: translateY(-1px);
+}
+.sponsor-card img {
+  flex: 0 0 auto;
+  width: 40px;
+  height: 40px;
+  border-radius: 9px;
+  object-fit: cover;
+  background: var(--accent-light);
+}
+.sponsor-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.sponsor-copy b {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.sponsor-copy small {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+@media (max-width: 520px) {
+  .sponsor-card {
+    flex-basis: 100%;
+  }
+}
