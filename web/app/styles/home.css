@@ -635,10 +635,11 @@
 }
 .sponsor-card {
   display: flex;
-  flex: 1 1 250px;
+  flex: 0 1 auto;
   align-items: center;
   gap: 11px;
   min-width: 0;
+  max-width: 100%;
   padding: 10px 12px;
   border: 1px solid var(--border-subtle);
   border-radius: var(--r-ctrl);
@@ -677,9 +678,4 @@ a.sponsor-card:hover {
   line-height: 1.5;
   color: var(--muted);
   overflow-wrap: anywhere;
-}
-@media (max-width: 520px) {
-  .sponsor-card {
-    flex-basis: 100%;
-  }
 }

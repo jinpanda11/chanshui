@@ -260,6 +260,49 @@ export default function DetectPage() {
           {tr("提交即分享 · 报告保留24小时")}
         </span>
       </header>
+      {sponsors.length > 0 && (
+        <section className="sponsor-strip" aria-label={tr("赞助商")}>
+          <div className="sponsor-strip-head">
+            <span className="sponsor-strip-kicker">{tr("赞助商")}</span>
+            <span className="sponsor-strip-note">{tr("感谢以下伙伴对本项目的支持")}</span>
+          </div>
+          <div className="sponsor-strip-list">
+            {sponsors.map((sp) => {
+              const body = (
+                <>
+                  {sp.image_url ? (
+                    <img
+                      src={sp.image_url}
+                      alt=""
+                      loading="lazy"
+                      referrerPolicy="no-referrer"
+                    />
+                  ) : null}
+                  <span className="sponsor-copy">
+                    <b>{sp.name}</b>
+                    {sp.text ? <small>{sp.text}</small> : null}
+                  </span>
+                </>
+              );
+              return sp.url ? (
+                <a
+                  key={sp.id}
+                  className="sponsor-card"
+                  href={sp.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  {body}
+                </a>
+              ) : (
+                <div key={sp.id} className="sponsor-card">
+                  {body}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
       <div className="opening">
       <AuditHero />
       <section className="hero-card connection-card" id="connection">
@@ -592,49 +635,6 @@ export default function DetectPage() {
         </div>
       </section>
       </div>
-      {sponsors.length > 0 && (
-        <section className="sponsor-strip" aria-label={tr("赞助商")}>
-          <div className="sponsor-strip-head">
-            <span className="sponsor-strip-kicker">{tr("赞助商")}</span>
-            <span className="sponsor-strip-note">{tr("感谢以下伙伴对本项目的支持")}</span>
-          </div>
-          <div className="sponsor-strip-list">
-            {sponsors.map((sp) => {
-              const body = (
-                <>
-                  {sp.image_url ? (
-                    <img
-                      src={sp.image_url}
-                      alt=""
-                      loading="lazy"
-                      referrerPolicy="no-referrer"
-                    />
-                  ) : null}
-                  <span className="sponsor-copy">
-                    <b>{sp.name}</b>
-                    {sp.text ? <small>{sp.text}</small> : null}
-                  </span>
-                </>
-              );
-              return sp.url ? (
-                <a
-                  key={sp.id}
-                  className="sponsor-card"
-                  href={sp.url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >
-                  {body}
-                </a>
-              ) : (
-                <div key={sp.id} className="sponsor-card">
-                  {body}
-                </div>
-              );
-            })}
-          </div>
-        </section>
-      )}
       <details className="ask-panel">
         <summary>{tr("单问单答")}</summary>
         <div className="advanced-grid">
