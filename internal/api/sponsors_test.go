@@ -43,8 +43,9 @@ func TestSponsorsPublicAndAdmin(t *testing.T) {
 	}
 
 	w := put(map[string]any{"items": []map[string]any{
-		{"id": "sp-acme", "name": " Acme ", "text": "新用户注册送 $5 ", "url": "https://example.com", "enabled": true},
+		{"id": "sp-acme", "name": " Acme ", "text": "新用户注册送 $5 ", "url": "https://example.com", "expires_at": "2099-12-31", "enabled": true},
 		{"id": "sp-acme", "name": "Hidden", "text": "内部测试", "enabled": false},
+		{"id": "sp-expired", "name": "Expired", "text": "过期活动", "expires_at": "2000-01-01", "enabled": true},
 	}})
 	if w.Code != 200 {
 		t.Fatalf("save sponsors: %d %s", w.Code, w.Body.String())
@@ -55,8 +56,8 @@ func TestSponsorsPublicAndAdmin(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &saved); err != nil {
 		t.Fatal(err)
 	}
-	if len(saved.Items) != 2 {
-		t.Fatalf("want 2 sponsors, got %d", len(saved.Items))
+	if len(saved.Items) != 3 {
+		t.Fatalf("want 3 sponsors, got %d", len(saved.Items))
 	}
 	if saved.Items[0].Name != "Acme" || saved.Items[0].Text != "新用户注册送 $5" {
 		t.Fatalf("sponsor not trimmed: %+v", saved.Items[0])
@@ -73,7 +74,7 @@ func TestSponsorsPublicAndAdmin(t *testing.T) {
 	if err := json.Unmarshal(r.Body.Bytes(), &pub); err != nil {
 		t.Fatal(err)
 	}
-	if r.Code != 200 || len(pub.Items) != 1 || pub.Items[0].Name != "Acme" {
+	if r.Code != 200 || len(pub.Items) != 1 || pub.Items[0].Name != "Acme" || pub.Items[0].ExpiresAt != "2099-12-31" {
 		t.Fatalf("public sponsors: %d %s", r.Code, r.Body.String())
 	}
 
@@ -82,7 +83,7 @@ func TestSponsorsPublicAndAdmin(t *testing.T) {
 	adminReq.Header.Set("Authorization", "Bearer "+s.adminToken)
 	adminW := httptest.NewRecorder()
 	s.Handler().ServeHTTP(adminW, adminReq)
-	if adminW.Code != 200 || !bytes.Contains(adminW.Body.Bytes(), []byte("Hidden")) {
+	if adminW.Code != 200 || !bytes.Contains(adminW.Body.Bytes(), []byte("Hidden")) || !bytes.Contains(adminW.Body.Bytes(), []byte("Expired")) {
 		t.Fatalf("admin list: %d %s", adminW.Code, adminW.Body.String())
 	}
 	// Invalid links are rejected.
@@ -91,5 +92,12 @@ func TestSponsorsPublicAndAdmin(t *testing.T) {
 	}})
 	if w.Code != 400 {
 		t.Fatalf("javascript URL accepted: %d %s", w.Code, w.Body.String())
+	}
+	// Invalid expiry dates are rejected.
+	w = put(map[string]any{"items": []map[string]any{
+		{"name": "Bad date", "text": "x", "expires_at": "2099/12/31", "enabled": true},
+	}})
+	if w.Code != 400 {
+		t.Fatalf("invalid expiry accepted: %d %s", w.Code, w.Body.String())
 	}
 }

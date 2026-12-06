@@ -778,6 +778,7 @@ export interface Sponsor {
   text: string;
   url?: string;
   image_url?: string;
+  expires_at?: string;
   enabled: boolean;
 }
 

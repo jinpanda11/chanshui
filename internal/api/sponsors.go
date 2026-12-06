@@ -22,12 +22,13 @@ const (
 
 // Sponsor is a homepage sponsor entry managed from the admin console.
 type Sponsor struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Text     string `json:"text"`
-	URL      string `json:"url,omitempty"`
-	ImageURL string `json:"image_url,omitempty"`
-	Enabled  bool   `json:"enabled"`
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Text      string `json:"text"`
+	URL       string `json:"url,omitempty"`
+	ImageURL  string `json:"image_url,omitempty"`
+	ExpiresAt string `json:"expires_at,omitempty"`
+	Enabled   bool   `json:"enabled"`
 }
 
 func (s *Server) loadSponsors(ctx context.Context) ([]Sponsor, error) {
@@ -55,8 +56,9 @@ func (s *Server) sponsorsPublic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	items := make([]Sponsor, 0, len(list))
+	now := time.Now()
 	for _, sp := range list {
-		if sp.Enabled {
+		if sp.Enabled && !sponsorExpired(sp, now) {
 			items = append(items, sp)
 		}
 	}
@@ -123,6 +125,7 @@ func normalizeSponsors(list []Sponsor) ([]Sponsor, error) {
 		sp.Text = strings.TrimSpace(sp.Text)
 		sp.URL = strings.TrimSpace(sp.URL)
 		sp.ImageURL = strings.TrimSpace(sp.ImageURL)
+		sp.ExpiresAt = strings.TrimSpace(sp.ExpiresAt)
 		if sp.Name == "" {
 			return nil, errors.New("赞助商名称不能为空")
 		}
@@ -137,6 +140,11 @@ func normalizeSponsors(list []Sponsor) ([]Sponsor, error) {
 		}
 		if sp.ImageURL != "" && !validSponsorLink(sp.ImageURL) {
 			return nil, errors.New("图片地址必须是 http(s) 地址")
+		}
+		if sp.ExpiresAt != "" {
+			if _, err := time.Parse("2006-01-02", sp.ExpiresAt); err != nil {
+				return nil, errors.New("到期日期格式应为 YYYY-MM-DD")
+			}
 		}
 		if !validSponsorID(sp.ID) {
 			sp.ID = newSponsorID()
@@ -187,4 +195,17 @@ func validSponsorLink(raw string) bool {
 		return false
 	}
 	return u.Scheme == "http" || u.Scheme == "https"
+}
+
+// sponsorExpired reports whether the sponsor's expiry date has fully passed.
+// A date-only expiry stays visible through the end of that day in local time.
+func sponsorExpired(sp Sponsor, now time.Time) bool {
+	if sp.ExpiresAt == "" {
+		return false
+	}
+	expiry, err := time.ParseInLocation("2006-01-02", sp.ExpiresAt, now.Location())
+	if err != nil {
+		return false
+	}
+	return !now.Before(expiry.AddDate(0, 0, 1))
 }

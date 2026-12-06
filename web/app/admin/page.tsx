@@ -100,6 +100,7 @@ type SponsorDraft = {
   text: string;
   url: string;
   image_url: string;
+  expires_at: string;
   enabled: boolean;
 };
 
@@ -109,6 +110,7 @@ const emptySponsor: SponsorDraft = {
   text: "",
   url: "",
   image_url: "",
+  expires_at: "",
   enabled: true,
 };
 
@@ -120,8 +122,16 @@ function toSponsorDraft(value: unknown): SponsorDraft {
     text: typeof raw.text === "string" ? raw.text : "",
     url: typeof raw.url === "string" ? raw.url : "",
     image_url: typeof raw.image_url === "string" ? raw.image_url : "",
+    expires_at: typeof raw.expires_at === "string" ? raw.expires_at : "",
     enabled: raw.enabled !== false,
   };
+}
+
+function localDateKey(): string {
+  const d = new Date();
+  const month = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${d.getFullYear()}-${month}-${day}`;
 }
 
 
@@ -639,6 +649,7 @@ export default function AdminPage() {
             text: sp.text,
             url: sp.url.trim(),
             image_url: sp.image_url.trim(),
+            expires_at: sp.expires_at,
             enabled: sp.enabled,
           })),
         }),
@@ -1430,6 +1441,11 @@ export default function AdminPage() {
                           />
                           <span>{tr("在首页显示")}</span>
                         </label>
+                        {sp.expires_at !== "" && sp.expires_at < localDateKey() && (
+                          <span className="admin-sponsor-expiry is-expired">
+                            {tr("已过期")}
+                          </span>
+                        )}
                         <div className="admin-sponsor-actions">
                           <button
                             className="admin-button ghost mini"
@@ -1512,6 +1528,24 @@ export default function AdminPage() {
                               })
                             }
                           />
+                        </div>
+                        <div className="field">
+                          <label htmlFor={`sponsor-expires-${index}`}>
+                            {tr("到期日期（可选）")}
+                          </label>
+                          <input
+                            id={`sponsor-expires-${index}`}
+                            type="date"
+                            value={sp.expires_at}
+                            onChange={(e) =>
+                              updateSponsor(index, {
+                                expires_at: e.target.value,
+                              })
+                            }
+                          />
+                          <small className="admin-hint">
+                            {tr("留空表示长期有效")}
+                          </small>
                         </div>
                       </div>
                     </article>

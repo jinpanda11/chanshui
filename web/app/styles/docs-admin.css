@@ -1214,6 +1214,19 @@ html[data-mode="dark"] .api-doc .api-detail pre {
   margin-left: auto;
 }
 
+.admin-shell .admin-sponsor-expiry {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border: 1px solid var(--bad-border);
+  border-radius: 999px;
+  background: var(--bad-bg);
+  color: var(--bad);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
 .admin-shell .admin-sponsor-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
