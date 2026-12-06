@@ -1124,12 +1124,12 @@ export default function AdminPage() {
           <span className="admin-kicker">{tr("管理员控制台")}</span>
           <h1>
             {authState === "authenticated"
-              ? tr("反馈与指纹")
+              ? tr("反馈、赞助商与指纹")
               : authState === "disabled"
                 ? tr("管理员入口未开启")
                 : tr("管理员登录")}
           </h1>
-          <p>{tr("查看用户反馈，维护自定义模型指纹。")}</p>
+          <p>{tr("查看用户反馈，配置首页赞助商，维护自定义模型指纹。")}</p>
         </div>
         {authState === "authenticated" && (
           <button
@@ -1382,7 +1382,7 @@ export default function AdminPage() {
               <div className="admin-card-head">
                 <div>
                   <h2>{tr("首页赞助商")}</h2>
-                  <p>{tr("按顺序展示在首页检测区下方；关闭开关的条目不会公开。")}</p>
+                  <p>{tr("按顺序展示在首页顶部；关闭开关或到期后自动隐藏。")}</p>
                 </div>
                 <div className="admin-actions">
                   <button
