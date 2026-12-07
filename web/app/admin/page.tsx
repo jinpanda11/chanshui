@@ -470,11 +470,16 @@ export default function AdminPage() {
   const [showCaptureKey, setShowCaptureKey] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
-  const [tab, setTab] = useState<"feedback" | "sponsors" | "fingerprint">("feedback");
+  const [tab, setTab] = useState<"feedback" | "sponsors" | "settings" | "fingerprint">("feedback");
   const [sponsors, setSponsors] = useState<SponsorDraft[]>([]);
   const [sponsorError, setSponsorError] = useState("");
   const [sponsorBusy, setSponsorBusy] = useState(false);
   const [sponsorSaved, setSponsorSaved] = useState(false);
+  const [contact, setContact] = useState("");
+  const [contactEnabled, setContactEnabled] = useState(true);
+  const [contactError, setContactError] = useState("");
+  const [contactBusy, setContactBusy] = useState(false);
+  const [contactSaved, setContactSaved] = useState(false);
 
   function setAuth(next: AuthState) {
     authStateRef.current = next;
@@ -494,6 +499,10 @@ export default function AdminPage() {
     setSponsors([]);
     setSponsorError("");
     setSponsorSaved(false);
+    setContact("");
+    setContactEnabled(true);
+    setContactError("");
+    setContactSaved(false);
   }
 
   function applyModelChange(nextModel: string) {
@@ -505,13 +514,18 @@ export default function AdminPage() {
   }
 
   async function load(signal?: AbortSignal) {
-    const [feedback, sponsorRes, fingerprints] = await Promise.all([
+    const [feedback, sponsorRes, contactRes, fingerprints] = await Promise.all([
       fetch("/api/admin/feedback", {
         cache: "no-store",
         credentials: "same-origin",
         signal,
       }),
       fetch("/api/admin/sponsors", {
+        cache: "no-store",
+        credentials: "same-origin",
+        signal,
+      }),
+      fetch("/api/admin/contact", {
         cache: "no-store",
         credentials: "same-origin",
         signal,
@@ -523,7 +537,7 @@ export default function AdminPage() {
       }),
     ]);
 
-    if (feedback.status === 404 || sponsorRes.status === 404 || fingerprints.status === 404) {
+    if (feedback.status === 404 || sponsorRes.status === 404 || contactRes.status === 404 || fingerprints.status === 404) {
       clearSessionData();
       setError("");
       setAuth("disabled");
@@ -573,6 +587,28 @@ export default function AdminPage() {
           ? sponsorData.items.map(toSponsorDraft)
           : [],
       );
+    }
+
+    if (contactRes.status === 401) {
+      clearSessionData();
+      setError(tr("管理员会话已失效，请重新登录。"));
+      setAuth("unauthenticated");
+      return;
+    }
+
+    if (!contactRes.ok) {
+      const contactErr = await contactRes.json().catch(() => ({}));
+      setContactError(
+        (typeof contactErr?.error === "string" && contactErr.error) ||
+          tr("联系方式读取失败"),
+      );
+    } else {
+      const contactData = await contactRes.json().catch(() => ({}));
+      setContactError("");
+      setContact(
+        typeof contactData.contact === "string" ? contactData.contact : "",
+      );
+      setContactEnabled(contactData.enabled !== false);
     }
 
     if (fingerprints.status === 401) {
@@ -676,6 +712,43 @@ export default function AdminPage() {
       setSponsorError(tr("网络连接中断或超时，请稍后重试"));
     } finally {
       setSponsorBusy(false);
+    }
+  }
+
+  async function saveContact() {
+    if (contactBusy) return;
+    setContactBusy(true);
+    setContactError("");
+    setContactSaved(false);
+    try {
+      const res = await fetch("/api/admin/contact", {
+        method: "PUT",
+        credentials: "same-origin",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ contact, enabled: contactEnabled }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        clearSessionData();
+        setAuth("unauthenticated");
+        setContactError(tr("管理员会话已失效，请重新登录。"));
+        return;
+      }
+      if (!res.ok) {
+        setContactError(
+          (typeof data?.error === "string" && data.error) || tr("保存失败"),
+        );
+        return;
+      }
+      setContact(typeof data.contact === "string" ? data.contact : "");
+      setContactEnabled(data.enabled !== false);
+      window.dispatchEvent(new Event("site-contact-updated"));
+      setContactSaved(true);
+      window.setTimeout(() => setContactSaved(false), 2500);
+    } catch {
+      setContactError(tr("网络连接中断或超时，请稍后重试"));
+    } finally {
+      setContactBusy(false);
     }
   }
 
@@ -1090,9 +1163,9 @@ export default function AdminPage() {
   }
 
   function handleTabKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
-    const order: Array<"feedback" | "sponsors" | "fingerprint"> = ["feedback", "sponsors", "fingerprint"];
+    const order: Array<"feedback" | "sponsors" | "settings" | "fingerprint"> = ["feedback", "sponsors", "settings", "fingerprint"];
     const idx = order.indexOf(tab);
-    let nextTab: "feedback" | "sponsors" | "fingerprint" | null = null;
+    let nextTab: "feedback" | "sponsors" | "settings" | "fingerprint" | null = null;
     if (event.key === "ArrowRight") nextTab = order[(idx + 1) % order.length];
     else if (event.key === "ArrowLeft")
       nextTab = order[(idx - 1 + order.length) % order.length];
@@ -1287,6 +1360,19 @@ export default function AdminPage() {
             >
               {tr("赞助商")}
               <span className="is-pill">{sponsors.length}</span>
+            </button>
+            <button
+              id="admin-tab-settings"
+              type="button"
+              role="tab"
+              aria-selected={tab === "settings"}
+              aria-controls="admin-panel-settings"
+              tabIndex={tab === "settings" ? 0 : -1}
+              className={tab === "settings" ? "active" : ""}
+              onClick={() => setTab("settings")}
+            >
+              {tr("站点设置")}
+              <span className="is-pill">{contact && contactEnabled ? 1 : 0}</span>
             </button>
             <button
               id="admin-tab-fingerprint"
@@ -1552,6 +1638,81 @@ export default function AdminPage() {
                   ))}
                 </div>
               )}
+            </section>
+          )}
+
+          {tab === "settings" && (
+            <section
+              className="admin-card"
+              role="tabpanel"
+              id="admin-panel-settings"
+              aria-labelledby="admin-tab-settings"
+            >
+              <div className="admin-card-head">
+                <div>
+                  <h2>{tr("站点设置")}</h2>
+                  <p>{tr("配置右上角的“联系站长”入口。")}</p>
+                </div>
+                <button
+                  className="admin-button primary"
+                  type="button"
+                  onClick={() => void saveContact()}
+                  disabled={contactBusy}
+                >
+                  {contactBusy
+                    ? tr("保存中…")
+                    : contactSaved
+                      ? tr("已保存")
+                      : tr("保存")}
+                </button>
+              </div>
+              {contactError && (
+                <div className="error-box" role="alert">
+                  {contactError}
+                </div>
+              )}
+              <div className="admin-contact-form">
+                <div className="field">
+                  <label htmlFor="site-contact">{tr("联系站长")}</label>
+                  <input
+                    id="site-contact"
+                    value={contact}
+                    maxLength={500}
+                    placeholder={tr("邮箱、QQ 群，或 https://...")}
+                    onChange={(e) => {
+                      setContact(e.target.value);
+                      setContactSaved(false);
+                    }}
+                  />
+                  <small className="admin-hint">
+                    {tr("填 http(s) 链接时点击直接跳转；填其他文字时点击会显示并可复制。留空则隐藏按钮。")}
+                  </small>
+                </div>
+                <label className="admin-contact-toggle">
+                  <input
+                    type="checkbox"
+                    checked={contactEnabled}
+                    onChange={(e) => {
+                      setContactEnabled(e.target.checked);
+                      setContactSaved(false);
+                    }}
+                  />
+                  <span>{tr("在右上角显示")}</span>
+                </label>
+                <div className="admin-contact-preview">
+                  <span className="admin-section-label">{tr("预览")}</span>
+                  {contactEnabled ? (
+                    <span className="theme-trigger contact-entry is-preview">
+                      <Icon name="feedback" width="15" height="15" />
+                      <span className="tool-label">{tr("联系站长")}</span>
+                    </span>
+                  ) : (
+                    <span className="admin-contact-off">
+                      {tr("按钮当前已隐藏")}
+                    </span>
+                  )}
+                </div>
+              </div>
             </section>
           )}
 

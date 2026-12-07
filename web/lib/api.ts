@@ -787,3 +787,16 @@ export const getSponsors = (signal?: AbortSignal) =>
     (data) => (Array.isArray(data.items) ? data.items : []),
   );
 
+export interface SiteContact {
+  contact: string;
+  enabled: boolean;
+}
+
+export const getSiteContact = (signal?: AbortSignal) =>
+  request<SiteContact>("/api/site/contact", undefined, undefined, signal).then(
+    (data) => ({
+      contact: typeof data.contact === "string" ? data.contact : "",
+      enabled: data.enabled !== false,
+    }),
+  );
+

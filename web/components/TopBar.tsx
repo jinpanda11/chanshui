@@ -2,6 +2,7 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import GitHubLink from "@/components/GitHubLink";
+import ContactButton from "@/components/ContactButton";
 import Icon, { IconName } from "@/components/Icon";
 import LanguageMenu from "@/components/LanguageMenu";
 import ThemeMenu from "@/components/ThemeMenu";
@@ -38,6 +39,7 @@ export default function TopBar() {
         })}
       </nav>
       <div className="topbar-tools">
+        <ContactButton />
         <LanguageMenu />
         <ThemeMenu />
         <GitHubLink />

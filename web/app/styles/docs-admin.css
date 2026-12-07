@@ -1255,3 +1255,43 @@ html[data-mode="dark"] .api-doc .api-detail pre {
     margin-left: 0;
   }
 }
+
+.admin-shell .admin-contact-form {
+  max-width: 680px;
+}
+
+.admin-shell .admin-contact-form .field {
+  margin-bottom: 14px;
+}
+
+.admin-shell .admin-contact-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 16px;
+  color: var(--ink-soft);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.admin-shell .admin-contact-toggle input {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+}
+
+.admin-shell .admin-contact-off {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.admin-shell .admin-contact-preview {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.admin-shell .admin-contact-preview .is-preview {
+  pointer-events: none;
+}

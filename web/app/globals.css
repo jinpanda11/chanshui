@@ -1102,7 +1102,7 @@ code {
   -webkit-backdrop-filter: blur(14px) saturate(1.15);
   border-bottom: 1px solid var(--line);
 }
-.app-topbar:has(.theme-popover, .lang-popover) {
+.app-topbar:has(.theme-popover, .lang-popover, .contact-popover) {
   z-index: var(--z-topbar-popover);
 }
 .topbar-nav {
@@ -1332,6 +1332,54 @@ code {
 }
 .theme-trigger.github-entry:hover > svg {
   transform: scale(1.1);
+}
+.contact-entry {
+  text-decoration: none;
+}
+.contact-entry > svg {
+  transform: none;
+}
+.contact-entry-wrap {
+  position: relative;
+}
+.contact-popover {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 7px);
+  z-index: var(--z-topbar-popover);
+  width: min(300px, calc(100vw - 24px));
+  padding: 12px;
+  background: var(--dialog-bg);
+  border: 1px solid var(--dialog-border);
+  border-radius: var(--r-sub);
+  box-shadow: var(--shadow-popover);
+  transform-origin: top right;
+  animation: popover-pop 160ms var(--ease-out) both;
+}
+.contact-text {
+  margin: 0 0 10px;
+  color: var(--ink);
+  font-size: 12.5px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.contact-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--card);
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color var(--t-fast) ease, color var(--t-fast) ease;
+}
+.contact-copy:hover {
+  border-color: var(--line-strong);
+  color: var(--ink);
 }
 .theme-dot {
   display: inline-block;
@@ -5597,6 +5645,14 @@ html[data-mode="dark"] .api-detail pre {
     width: 32px;
     min-width: 32px;
     padding: 0;
+  }
+  .topbar-tools .contact-entry {
+    width: 32px;
+    min-width: 32px;
+    padding: 0;
+  }
+  .topbar-tools .contact-entry .tool-label {
+    display: none;
   }
   .main-stage {
     padding: 16px 14px calc(32px + env(safe-area-inset-bottom, 0px));
