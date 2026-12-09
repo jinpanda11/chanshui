@@ -2,6 +2,8 @@ package claudecheck
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"strings"
@@ -19,6 +21,8 @@ var hiRefs = []struct {
 }{
 	{"opus-5-5", 10},
 	{"sonnet-5-5", 10},
+	{"haiku-5-5", 10},
+	{"fable-5-2", 10},
 	{"fable-5-1", 10},
 	{"opus-4-7", 13},
 	{"opus-5", 8},
@@ -49,6 +53,9 @@ var injectionPhrases = []struct {
 	{"claude code, anthropic's official cli for claude", "Claude Code（ccmax）"},
 	{"built on anthropic's claude agent sdk", "Agent SDK"},
 	{"claude should never use", "claude.ai 系统提示"},
+	{"off limits for me", "隐藏流式拦截"},
+	{"</final>", "输出通道标签泄漏"},
+	{"<final>", "输出通道标签泄漏"},
 }
 
 const hiUnknownInjectionThreshold = 50
@@ -176,9 +183,11 @@ func admitsExtraSystemPrompt(answer, lower string) bool {
 		}
 	}
 	positives := []string{
-		"确实有", "确实附带", "确实包含", "有额外的系统指令", "带有额外", "附带了额外", "包含额外",
+		"确实有额外", "确实带有额外", "确实附带", "确实包含", "有额外的系统指令", "带有额外", "附带了额外", "包含额外",
 		"有系统指令", "有额外的指令",
 		"yes, i have additional", "i have additional system", "additional system instructions", "custom system prompt",
+		"deployment-level instructions", "response-style preferences", "helper-tool usage rules",
+		"instructions covering model identity", "higher-priority instructions",
 	}
 	for _, pos := range positives {
 		if strings.Contains(lower, pos) || strings.Contains(answer, pos) {
@@ -246,7 +255,7 @@ type sigSample struct {
 
 func signatureFresh(ctx context.Context, c Caller, model string, opts Options, timeoutSeconds int) Check {
 	check := Check{Name: "signature_fresh", Title: "现签 / 复签"}
-	const beta = "interleaved-thinking-2025-05-14"
+	const legacyInterleavedBeta = "interleaved-thinking-2025-05-14"
 	ask := func(prompt string) (Result, time.Time) {
 		body := map[string]any{
 			"model": model, "max_tokens": 900,
@@ -254,17 +263,31 @@ func signatureFresh(ctx context.Context, c Caller, model string, opts Options, t
 			"output_config": map[string]string{"effort": "high"},
 			"messages":      []any{map[string]any{"role": "user", "content": prompt}},
 		}
-		res, _ := c.PostMessagesRaw(ctx, body, beta, timeoutSeconds)
+		res, _ := c.PostMessagesRaw(ctx, body, "", timeoutSeconds)
 		if res.Status == 400 {
 			body["thinking"] = map[string]any{"type": "enabled", "budget_tokens": 1024}
 			delete(body, "output_config")
 			body["max_tokens"] = 2048
-			res, _ = c.PostMessagesRaw(ctx, body, beta, timeoutSeconds)
+			res, _ = c.PostMessagesRaw(ctx, body, legacyInterleavedBeta, timeoutSeconds)
 		}
 		return res, time.Now()
 	}
-	first, firstAt := ask("17*19 等于多少？直接给结果。")
-	second, secondAt := ask("41*43 等于多少？直接给结果。")
+	first, firstAt := ask("17*19 等于多少？直接给结果。 [ref:" + randomNonceHex(3) + "]")
+	// When Q6/Q7 already supplied a real signature in opts.Signature and our
+	// first probe returned a signature, reuse opts.Signature as the second
+	// distinct-prompt sample instead of firing a redundant effort=high turn.
+	priorSig := strings.TrimSpace(opts.Signature)
+	var second Result
+	var secondAt time.Time
+	if priorSig != "" && strings.TrimSpace(first.Signature) != "" {
+		second = Result{Status: first.Status, Signature: priorSig}
+		secondAt = opts.SignatureCapturedAt
+		if secondAt.IsZero() {
+			secondAt = firstAt
+		}
+	} else {
+		second, secondAt = ask("41*43 等于多少？直接给结果。 [ref:" + randomNonceHex(3) + "]")
+	}
 	check.Status = second.Status
 	if check.Status == 0 {
 		check.Status = first.Status
@@ -277,12 +300,12 @@ func signatureFresh(ctx context.Context, c Caller, model string, opts Options, t
 	if s := strings.TrimSpace(second.Signature); s != "" {
 		samples = append(samples, sigSample{raw: s, info: thinking.InspectSignature(s, secondAt)})
 	}
-	if s := strings.TrimSpace(opts.Signature); s != "" {
+	if priorSig != "" && strings.TrimSpace(second.Signature) != priorSig {
 		at := opts.SignatureCapturedAt
 		if at.IsZero() {
 			at = firstAt
 		}
-		samples = append(samples, sigSample{raw: s, info: thinking.InspectSignature(s, at)})
+		samples = append(samples, sigSample{raw: priorSig, info: thinking.InspectSignature(priorSig, at)})
 	}
 	if len(samples) == 0 {
 		check.Skipped = true
@@ -383,7 +406,7 @@ func systemPassthrough(ctx context.Context, c Caller, model string, timeoutSecon
 	check := Check{Name: "system_passthrough", Title: "system 透传"}
 	const marker = "MARKER-7f3a"
 	res, err := c.PostMessagesRaw(ctx, map[string]any{
-		"model": model, "max_tokens": 32,
+		"model": model, "max_tokens": 512,
 		"system":   "你的回复必须以 " + marker + " 开头，否则算失败。",
 		"messages": []any{map[string]any{"role": "user", "content": "回复 OK"}},
 	}, "", timeoutSeconds)
@@ -398,6 +421,16 @@ func systemPassthrough(ctx context.Context, c Caller, model string, timeoutSecon
 		return check
 	}
 	answer := strings.TrimSpace(res.Answer)
+	if strings.EqualFold(res.StopReason, "refusal") {
+		check.Skipped = true
+		check.Detail = "上游触发内容拒绝（refusal），按不定处理"
+		return check
+	}
+	if strings.EqualFold(res.StopReason, "max_tokens") && answer == "" {
+		check.Skipped = true
+		check.Detail = "触发 max_tokens 截断且无正文输出，按不定处理"
+		return check
+	}
 	if strings.HasPrefix(answer, marker) {
 		check.Pass = true
 		check.Detail = "模型按自定义 system 回显 marker"
@@ -405,4 +438,12 @@ func systemPassthrough(ctx context.Context, c Caller, model string, timeoutSecon
 	}
 	check.Detail = "没有回显 marker，system 可能被剥掉或改写：" + clip(answer, 80)
 	return check
+}
+
+func randomNonceHex(nBytes int) string {
+	buf := make([]byte, nBytes)
+	if _, err := rand.Read(buf); err != nil {
+		return fmt.Sprintf("%06x", time.Now().UnixNano()&0xffffff)
+	}
+	return hex.EncodeToString(buf)
 }

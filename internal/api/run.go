@@ -137,13 +137,18 @@ func (a deepAdapter) PostMessagesRaw(ctx context.Context, body map[string]any, b
 		OutputTokens:            raw.OutputTokens,
 		ThinkingTokens:          raw.ThinkingTokens,
 		ThinkingLen:             raw.ThinkingLen,
+		ThinkingText:            raw.ThinkingText,
 		CacheRead:               raw.CacheRead,
 		CacheCreation5m:         raw.CacheCreation5m,
 		CacheCreation1h:         raw.CacheCreation1h,
 		Signature:               raw.Signature,
+		ToolUseCount:            raw.ToolUseCount,
+		ToolUseInput:            raw.ToolUseInput,
 		HasCompaction:           raw.HasCompaction,
 		AppliedEdits:            raw.AppliedEdits,
 		ClearedInputTokens:      raw.ClearedInputTokens,
+		TextChunkLens:           raw.TextChunkLens,
+		TextChunkTimesMs:        raw.TextChunkTimesMs,
 	}, nil
 }
 
@@ -202,7 +207,10 @@ func (a behaviorAdapter) Call(ctx context.Context, model, prompt string, max int
 func (s *Server) numeric(ctx context.Context, g gateway.Client, q Request) (any, error) {
 	bank := s.currentBank()
 	if !familyHasNumericBaseline(bank, q.Model) {
-		b, e := fingerprint.CompareBehavior(ctx, behaviorAdapter{g, q.Timeout}, q.Model, bank, fingerprint.Attribution{LowConfidence: true})
+		b, e := fingerprint.CompareBehavior(ctx, behaviorAdapter{g, q.Timeout}, q.Model, bank, fingerprint.Attribution{
+			LowConfidence: true,
+			Family:        integrity.ModelFamily(q.Model),
+		})
 		if e != nil {
 			return nil, e
 		}
@@ -250,7 +258,11 @@ func (s *Server) numeric(ctx context.Context, g gateway.Client, q Request) (any,
 				if ref := bank.NumericModel(q.Model); (ref != nil && ref.ReferenceSamples > 0) || integrity.ModelFamily(q.Model) == "deepseek" {
 					maxTokens = 16384
 				}
-				m, e := g.CallMessages(ctx, gateway.CallRequest{Model: q.Model, Prompt: ch.Prompt, MaxTokens: maxTokens, Stream: g.ProtocolFor(q.Model) != "messages", TimeoutSeconds: q.Timeout, SuppressDefaultEffort: true})
+				numReq := gateway.CallRequest{Model: q.Model, Prompt: ch.Prompt, MaxTokens: maxTokens, Stream: g.ProtocolFor(q.Model) != "messages", TimeoutSeconds: q.Timeout, SuppressDefaultEffort: true}
+				if integrity.ModelFamily(q.Model) == "deepseek" {
+					numReq.Effort = "none"
+				}
+				m, e := g.CallMessages(ctx, numReq)
 				errText := m.Err
 				if e != nil {
 					errText = e.Error()
@@ -995,6 +1007,9 @@ func (s *Server) preflight(ctx context.Context, g gateway.Client, q Request) str
 	}
 	m, err := g.CallMessages(ctx, gateway.CallRequest{Model: q.Model, Prompt: "hi", MaxTokens: 8, TimeoutSeconds: timeout, SuppressDefaultEffort: true})
 	if err != nil {
+		if ctx.Err() == nil && isHardDeadHostError(err.Error()) {
+			return "整单失败：" + gateway.FriendlyError(0, err.Error(), 1)
+		}
 		return ""
 	}
 	switch {
@@ -1004,6 +1019,26 @@ func (s *Server) preflight(ctx context.Context, g gateway.Client, q Request) str
 		return "整单失败：" + gateway.FriendlyError(m.Status, m.Err, m.Attempts)
 	}
 	return ""
+}
+
+func isHardDeadHostError(errText string) bool {
+	lower := strings.ToLower(errText)
+	for _, kw := range []string{
+		"no such host",
+		"connection refused",
+		"connection reset by peer",
+		"wsarecv: an existing connection was forcibly closed",
+		"no route to host",
+		"network is unreachable",
+		"server misbehaving",
+		"tls:",
+		"x509:",
+	} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 // abortTask marks every unfinished probe with the preflight error.
@@ -1210,7 +1245,7 @@ func (s *Server) converse(ctx context.Context, t *Task, q Request, g gateway.Cli
 		}
 		t.mu.Unlock()
 	}
-	record := func(kind, id, title string, m gateway.Metrics, ms int64, errText string) {
+	record := func(kind, id, title string, m gateway.Metrics, ms int64, errText string, retried bool) {
 		turn := convTurn{Index: len(report.Turns) + 1, Kind: kind, ID: id, Title: title, Read: m.CacheRead, Write: m.CacheCreation5m + m.CacheCreation1h, Input: m.InputTokens, Output: m.OutputTokens, Ms: ms, Error: errText,
 			ReadReported: m.CacheReadReported, WriteReported: m.CacheWriteReported, InputReported: m.UsagePresent || m.InputTokens > 0, OutputReported: m.UsagePresent || m.OutputTokens > 0}
 		turn.HitRate = convHit(turn.Read, turn.Input+turn.Read+turn.Write)
@@ -1223,7 +1258,9 @@ func (s *Server) converse(ctx context.Context, t *Task, q Request, g gateway.Cli
 			if prevTotal > 0 {
 				// Under-read drops the tail; a jump over the previous prefix means
 				// the gateway landed on an account with a different cache.
-				if turn.Read*4 < prevTotal*3 || (prevWrote && turn.Read*4 > prevTotal*5) {
+				// Exempt retried turns from the upper-bound over-read check because
+				// attempt 1 already wrote this turn's prompt into the same cache.
+				if turn.Read*4 < prevTotal*3 || (!retried && prevWrote && turn.Read*4 > prevTotal*5) {
 					turn.Dropped = true
 				}
 			} else if wroteBefore && turn.Read == 0 && turn.Write > 64 {
@@ -1240,7 +1277,10 @@ func (s *Server) converse(ctx context.Context, t *Task, q Request, g gateway.Cli
 		}
 		report.Turns = append(report.Turns, turn)
 	}
-	call := func(prompt string, max int, thinking *gateway.ThinkingConfig) (gateway.Metrics, string, int64) {
+	canFallbackThinking := func(m gateway.Metrics) bool {
+		return m.StopReason != "max_tokens" && m.StopReason != "length" && !strings.EqualFold(m.StopReason, "refusal")
+	}
+	call := func(prompt string, max int, thinking *gateway.ThinkingConfig) (gateway.Metrics, string, int64, bool) {
 		req := gateway.CallRequest{Model: q.Model, Prompt: prompt, MaxTokens: max, Stream: true, TimeoutSeconds: q.Timeout, Thinking: thinking,
 			History: append([]gateway.ConversationMessage(nil), history...), System: system}
 		if protocol == "messages" {
@@ -1252,9 +1292,10 @@ func (s *Server) converse(ctx context.Context, t *Task, q Request, g gateway.Cli
 			m.Err = e.Error()
 		}
 		text := strings.TrimSpace(m.Answer)
-		if text == "" && gateway.IsClaude(q.Model) && m.StopReason != "max_tokens" && m.StopReason != "length" {
+		if text == "" && gateway.IsClaude(q.Model) && canFallbackThinking(m) {
 			text = strings.TrimSpace(m.ThinkingText)
 		}
+		retried := m.Attempts > 1
 		// Same turn retried without thinking keeps the thread intact; a fresh
 		// request would drop the prefix this mode is measuring.
 		if text == "" && m.Err == "" && m.Status == 200 {
@@ -1262,18 +1303,19 @@ func (s *Server) converse(ctx context.Context, t *Task, q Request, g gateway.Cli
 			plain.Thinking = nil
 			plain.SuppressDefaultEffort = true
 			if m2, e2 := g.CallMessages(ctx, plain); e2 == nil && m2.Err == "" {
+				retried = true
 				m = m2
 				text = strings.TrimSpace(m2.Answer)
-				if text == "" && gateway.IsClaude(q.Model) {
+				if text == "" && gateway.IsClaude(q.Model) && canFallbackThinking(m2) {
 					text = strings.TrimSpace(m2.ThinkingText)
 				}
 			}
 		}
-		return m, text, time.Since(start).Milliseconds()
+		return m, text, time.Since(start).Milliseconds(), retried
 	}
 	turn := func(kind, id, title, prompt string, max int, thinking *gateway.ThinkingConfig) (gateway.Metrics, string) {
-		m, text, ms := call(prompt, max, thinking)
-		record(kind, id, title, m, ms, redact(m.Err, q.Key))
+		m, text, ms, retried := call(prompt, max, thinking)
+		record(kind, id, title, m, ms, redact(m.Err, q.Key), retried)
 		history = append(history,
 			gateway.ConversationMessage{Role: "user", Content: prompt},
 			gateway.ConversationMessage{Role: "assistant", Content: convEcho(text)})
@@ -1298,6 +1340,8 @@ func (s *Server) converse(ctx context.Context, t *Task, q Request, g gateway.Cli
 		var e error
 		if m.Err != "" {
 			e = fmt.Errorf("%s", m.Err)
+		} else if strings.EqualFold(m.StopReason, "refusal") && strings.TrimSpace(text) == "" {
+			e = fmt.Errorf("上游触发内容拒绝（refusal）")
 		}
 		v, _ := s.finishQuestion(ctx, g, q, item, m, e, text)
 		status := "done"
@@ -1433,9 +1477,20 @@ func (s *Server) askQuestion(ctx context.Context, g gateway.Client, q Request, i
 	truncated := func(m gateway.Metrics) bool {
 		return m.StopReason == "max_tokens" || m.StopReason == "length"
 	}
-	ask := func(plain bool) (gateway.Metrics, error) {
-		req := gateway.CallRequest{Model: q.Model, Prompt: prompt, Images: questionImages(item), System: []gateway.SystemBlock{{Text: "禁止使用任何工具。如题面包含简单编码（URL、十六进制 ASCII 或 Base64），请直接心算解码理解后再作答；可简要写出解码与推导，回答最后单独一行：最终答案: <短结论>。"}}, Thinking: iqThinking(q.Model), MaxTokens: 8192, Stream: true, TimeoutSeconds: q.Timeout, Validate: func(m gateway.Metrics) error {
-			if !truncated(m) && strings.TrimSpace(m.Answer) == "" && (!gateway.IsClaude(q.Model) || strings.TrimSpace(m.ThinkingText) == "") {
+	noThinkingFallback := func(m gateway.Metrics) bool {
+		return truncated(m) || strings.EqualFold(m.StopReason, "refusal")
+	}
+	ask := func(plain bool, promptOverride string, effortOverride string) (gateway.Metrics, error) {
+		usePrompt := prompt
+		if promptOverride != "" {
+			usePrompt = promptOverride
+		}
+		maxTok := 8192
+		if item.ID == "vision" {
+			maxTok = 12288
+		}
+		req := gateway.CallRequest{Model: q.Model, Prompt: usePrompt, Images: questionImages(item), System: []gateway.SystemBlock{{Text: "禁止使用任何工具。如题面包含简单编码（URL、十六进制 ASCII 或 Base64），请直接心算解码理解后再作答；可简要写出解码与推导，回答最后单独一行：最终答案: <短结论>。"}}, Thinking: iqThinking(q.Model), MaxTokens: maxTok, Stream: true, TimeoutSeconds: q.Timeout, Validate: func(m gateway.Metrics) error {
+			if !noThinkingFallback(m) && strings.TrimSpace(m.Answer) == "" && (!gateway.IsClaude(q.Model) || strings.TrimSpace(m.ThinkingText) == "") {
 				return fmt.Errorf("empty response")
 			}
 			return nil
@@ -1447,6 +1502,9 @@ func (s *Server) askQuestion(ctx context.Context, g gateway.Client, q Request, i
 			if gateway.IsDeepSeek(q.Model) {
 				req.Effort = "none"
 			}
+		} else if effortOverride != "" {
+			req.Effort = effortOverride
+			req.SuppressDefaultEffort = false
 		} else if item.ID == "vision" {
 			// 识图题显式 high；上游不认 effort 时由 CallMessages 回退到不指定。
 			req.Effort = "high"
@@ -1454,29 +1512,59 @@ func (s *Server) askQuestion(ctx context.Context, g gateway.Client, q Request, i
 		}
 		return g.CallMessages(ctx, req)
 	}
-	m, e := ask(false)
+	m, e := ask(false, "", "")
 	if e == nil && m.Err != "" {
 		e = fmt.Errorf("%s", m.Err)
 	}
-	// 截断的思考不是答案，别拿它冒充识图结果。
+	// 截断或拒绝的思考不是答案，别拿它冒充作答结果。
 	text := m.Answer
-	if strings.TrimSpace(text) == "" && gateway.IsClaude(q.Model) && !truncated(m) {
+	if strings.TrimSpace(text) == "" && gateway.IsClaude(q.Model) && !noThinkingFallback(m) {
 		text = m.ThinkingText
 	}
 	if strings.TrimSpace(text) == "" && (e == nil || m.Status == 200) {
-		if m2, e2 := ask(true); e2 == nil && m2.Status == 200 {
+		retryPrompt := ""
+		retryPlain := true
+		retryEffort := ""
+		if strings.EqualFold(m.StopReason, "refusal") && item.ID != "vision" {
+			// Encoded Base64/Hex IQ prompts trigger false refusals on some
+			// Claude filters; fall back to the decoded plain-text question so
+			// honest channels are graded on reasoning rather than refusal noise.
+			if decoded, decErr := iq.DecodePrompt(item.Prompt); decErr == nil && strings.TrimSpace(decoded) != "" {
+				retryPrompt = decoded + "\n\n回答最后单独一行：最终答案: <短结论>。"
+				retryPlain = false
+			}
+		} else if item.ID == "vision" && truncated(m) {
+			// Try lower effort with thinking intact before dropping thinking completely.
+			retryPlain = false
+			retryEffort = "low"
+		}
+		if m2, e2 := ask(retryPlain, retryPrompt, retryEffort); e2 == nil && m2.Status == 200 {
 			m, e = m2, nil
 			if m.Err != "" {
 				e = fmt.Errorf("%s", m.Err)
 			}
 			text = m.Answer
-			if strings.TrimSpace(text) == "" && !truncated(m) {
+			if strings.TrimSpace(text) == "" && !noThinkingFallback(m) {
 				text = m.ThinkingText
+			}
+		}
+		if strings.TrimSpace(text) == "" && !retryPlain && (e == nil || m.Status == 200) {
+			if m3, e3 := ask(true, retryPrompt, ""); e3 == nil && m3.Status == 200 {
+				m, e = m3, nil
+				if m.Err != "" {
+					e = fmt.Errorf("%s", m.Err)
+				}
+				text = m.Answer
+				if strings.TrimSpace(text) == "" && !noThinkingFallback(m) {
+					text = m.ThinkingText
+				}
 			}
 		}
 	}
 	if e == nil && strings.TrimSpace(text) == "" {
-		if truncated(m) {
+		if strings.EqualFold(m.StopReason, "refusal") {
+			e = fmt.Errorf("上游触发内容拒绝（refusal）")
+		} else if truncated(m) {
 			e = fmt.Errorf("输出被 max_tokens 截断，未作为错误答案判分")
 		} else {
 			e = fmt.Errorf("正文与思考均为空")
@@ -1797,7 +1885,8 @@ func buildTotalFor(v Verdict, model string, selected map[string]bool) integrity.
 	if selected != nil {
 		cacheApply = selected["cache"]
 	}
-	if penalized := antiCheatPenalizedParts(v.AntiCheat); len(penalized) > 0 {
+	penalized := antiCheatPenalizedParts(v.AntiCheat)
+	if len(penalized) > 0 {
 		if penalized["fingerprint"] && want("fingerprint") {
 			fpKnown, fpPoints = true, 0
 		}
@@ -1833,7 +1922,7 @@ func buildTotalFor(v Verdict, model string, selected map[string]bool) integrity.
 		{Key: "thinking", Label: "思维链回传", Applicable: thinkApply, Known: thinkKnown, Points: thinkPoints, MaxPoints: thinkMax},
 		{Key: "cache", Label: "缓存读写", Applicable: cacheApply, Known: cacheKnown, Points: cachePoints, MaxPoints: 1},
 	}
-	parts = append(parts, claudeChannelParts(v, model, want("thinking"))...)
+	parts = append(parts, claudeChannelParts(v, model, want("thinking"), penalized)...)
 	parts = append(parts, deepseekChannelParts(v, model, selected)...)
 	parts = append(parts, kimiChannelParts(v, model, selected)...)
 	return integrity.Compose(parts)

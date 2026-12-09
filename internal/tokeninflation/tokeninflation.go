@@ -471,7 +471,7 @@ func RunWithRand(ctx context.Context, gw gateway.Client, model string, timeoutSe
 
 func summarize(res *Result, firstValid, lastValid *Round, hiddenReasoningSeen bool) {
 	var sumEstIn, sumRepIn int
-	var sumEstOut, sumRepOut int
+	var sumEstOut, sumRepOut, sumEffRepOut int
 	var inUsable, outUsable int
 	var maxInPct, maxOutPct *float64
 	var statusSignal float64
@@ -481,6 +481,21 @@ func summarize(res *Result, firstValid, lastValid *Round, hiddenReasoningSeen bo
 		if !hasSignal || v > statusSignal {
 			statusSignal = v
 			hasSignal = true
+		}
+	}
+
+	// Compute multi-round input slope first: when available, gating input
+	// inflation on delta_input_inflation_pct cancels fixed system-prompt /
+	// framing overhead so honest routes with negative or near-zero slope never
+	// false-trigger "inflated" from a small round's absolute ratio.
+	if firstValid != nil && lastValid != nil && lastValid.Index > firstValid.Index {
+		dEst := lastValid.EstimatedInput - firstValid.EstimatedInput
+		dRep := lastValid.ReportedInput - firstValid.ReportedInput
+		if dEst >= 100 {
+			res.DeltaInputInflationPct = calcPct(dRep, dEst)
+			if res.DeltaInputInflationPct != nil {
+				consider(*res.DeltaInputInflationPct)
+			}
 		}
 	}
 
@@ -498,9 +513,11 @@ func summarize(res *Result, firstValid, lastValid *Round, hiddenReasoningSeen bo
 					cp := v
 					maxInPct = &cp
 				}
-				consider(v)
+				if res.DeltaInputInflationPct == nil {
+					consider(v)
+				}
 			}
-			if r.DeltaInputInflationPct != nil && r.DeltaEstimatedInput >= 100 {
+			if res.DeltaInputInflationPct == nil && r.DeltaInputInflationPct != nil && r.DeltaEstimatedInput >= 100 {
 				consider(*r.DeltaInputInflationPct)
 			}
 		}
@@ -515,6 +532,7 @@ func summarize(res *Result, firstValid, lastValid *Round, hiddenReasoningSeen bo
 			if r.HiddenReasoning && r.ThinkingTokens > 0 && effRepOut > r.ThinkingTokens {
 				effRepOut -= r.ThinkingTokens
 			}
+			sumEffRepOut += effRepOut
 			effPct := round1((float64(effRepOut) - float64(r.EstimatedOutput)) / float64(r.EstimatedOutput) * 100)
 			if r.EstimatedOutput >= 100 {
 				if maxOutPct == nil || effPct > *maxOutPct {
@@ -535,18 +553,8 @@ func summarize(res *Result, firstValid, lastValid *Round, hiddenReasoningSeen bo
 
 	if inUsable > 0 && sumEstIn > 0 {
 		res.InputInflationPct = calcPct(sumRepIn, sumEstIn)
-		if res.InputInflationPct != nil && sumEstIn >= 100 {
+		if res.DeltaInputInflationPct == nil && res.InputInflationPct != nil && sumEstIn >= 100 {
 			consider(*res.InputInflationPct)
-		}
-	}
-	if firstValid != nil && lastValid != nil && lastValid.Index > firstValid.Index {
-		dEst := lastValid.EstimatedInput - firstValid.EstimatedInput
-		dRep := lastValid.ReportedInput - firstValid.ReportedInput
-		if dEst >= 100 {
-			res.DeltaInputInflationPct = calcPct(dRep, dEst)
-			if res.DeltaInputInflationPct != nil {
-				consider(*res.DeltaInputInflationPct)
-			}
 		}
 	}
 	if outUsable > 0 && sumEstOut > 0 {
@@ -573,7 +581,11 @@ func summarize(res *Result, firstValid, lastValid *Round, hiddenReasoningSeen bo
 	}
 
 	inStr := formatSignedPct(res.InputInflationPct)
-	outStr := formatSignedPct(res.OutputInflationPct)
+	outDisplayPct := res.OutputInflationPct
+	if hiddenReasoningSeen && outUsable > 0 && sumEstOut > 0 {
+		outDisplayPct = calcPct(sumEffRepOut, sumEstOut)
+	}
+	outStr := formatSignedPct(outDisplayPct)
 
 	switch {
 	case hasSignal && statusSignal >= InflatedPct:

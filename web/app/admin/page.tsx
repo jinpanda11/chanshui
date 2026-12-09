@@ -1305,6 +1305,7 @@ export default function AdminPage() {
                   autoFocus
                   spellCheck={false}
                   autoCapitalize="off"
+                  autoCorrect="off"
                   required
                 />
                 <button
@@ -1773,6 +1774,9 @@ export default function AdminPage() {
                           }
                           placeholder={tr("只用于本次采集")}
                           autoComplete="off"
+                          autoCapitalize="off"
+                          autoCorrect="off"
+                          spellCheck={false}
                           required
                         />
                         <button

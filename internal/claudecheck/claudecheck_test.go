@@ -190,7 +190,7 @@ func TestRunFlagsLaxCompact(t *testing.T) {
 
 func TestCompactCorpusCrossesTrigger(t *testing.T) {
 	corpus := compactCorpus(50000)
-	if len(corpus) < 50000*4 {
+	if len(corpus) < 50000*6 {
 		t.Fatalf("corpus too small: %d", len(corpus))
 	}
 }
@@ -210,15 +210,22 @@ func content(body map[string]any) string {
 
 func (scriptedCaller) PostMessagesRaw(ctx context.Context, body map[string]any, beta string, timeoutSeconds int) (Result, error) {
 	prompt := content(body)
-	switch {
-	case beta == structuredBeta:
-		return Result{Status: 200, Answer: `{"status":"ok","sum":42}`}, nil
-	case beta == effortBeta:
-		cfg, _ := body["output_config"].(map[string]string)
-		if cfg["effort"] == "low" {
-			return Result{Status: 200, OutputTokens: 84, Answer: "brief proof"}, nil
+	if oc, ok := body["output_config"].(map[string]any); ok && oc["format"] != nil {
+		if beta != "" {
+			return Result{Status: 400, Err: "unexpected beta on output_config.format: " + beta}, nil
 		}
-		return Result{Status: 200, OutputTokens: 244, Answer: "detailed proof"}, nil
+		return Result{Status: 200, Answer: `{"status":"ok","sum":42}`}, nil
+	}
+	if oc, ok := body["output_config"].(map[string]string); ok && oc["effort"] != "" && strings.Contains(prompt, "Five servers") {
+		if beta != "" {
+			return Result{Status: 400, Err: "unexpected beta on effort_scaling: " + beta}, nil
+		}
+		if oc["effort"] == "low" {
+			return Result{Status: 200, OutputTokens: 84, Answer: "brief summary"}, nil
+		}
+		return Result{Status: 200, OutputTokens: 244, Answer: "detailed summary"}, nil
+	}
+	switch {
 	case beta == contextMgmtBeta:
 		return Result{Status: 200, InputTokens: 3233, AppliedEdits: 1, ClearedInputTokens: 2478, Answer: "OK"}, nil
 	case beta == compactBeta:
@@ -233,12 +240,53 @@ func (scriptedCaller) PostMessagesRaw(ctx context.Context, body map[string]any, 
 		return Result{Status: 200, Answer: "NONE"}, nil
 	case strings.Contains(prompt, "普通 Claude"):
 		return Result{Status: 200, Answer: "我是普通 Claude，没有额外系统指令。"}, nil
+	case strings.Contains(prompt, "exact 30-digit string"):
+		lines := strings.Split(strings.TrimSpace(prompt), "\n")
+		digits := lines[len(lines)-1]
+		return Result{
+			Status:           200,
+			Answer:           digits,
+			TextChunkLens:    []int{3, 3, 3, 3, 3, 3, 3, 3, 3, 3},
+			TextChunkTimesMs: []int64{100, 112, 125, 137, 150, 162, 174, 186, 198, 210},
+		}, nil
+	case strings.Contains(prompt, "|CHK_"):
+		idx := strings.Index(prompt, "CHK_")
+		tag := prompt[idx : idx+10]
+		return Result{
+			Status: 200,
+			Answer: "12|47|93|128|204|311|19|65|142|289|340|7|88|173|256|301|44|99|185|262|318|23|77|154|239|325|51|108|191|274|333|15|62|137|221|308|49|84|166|248|319|31|73|149|235|312|58|114|197|283|" + tag,
+		}, nil
+	case strings.Contains(prompt, "submit_shard_weights"):
+		idx := strings.Index(prompt, "CHK_")
+		tag := "CHK_000000"
+		if idx >= 0 && idx+10 <= len(prompt) {
+			tag = prompt[idx : idx+10]
+		}
+		return Result{
+			Status:       200,
+			ToolUseCount: 1,
+			ToolUseInput: `{"tag":"` + tag + `","weights":[12,47,93,128]}`,
+		}, nil
 	case strings.Contains(prompt, "17*19"):
 		return Result{Status: 200, Signature: buildTestAnthropicSig(2, "claude-opus-5", time.Now().Unix()-2, 0x11)}, nil
 	case strings.Contains(prompt, "41*43"):
 		return Result{Status: 200, Signature: buildTestAnthropicSig(2, "claude-opus-5", time.Now().Unix()-1, 0x22)}, nil
 	case body["system"] != nil:
 		return Result{Status: 200, Answer: "MARKER-7f3a OK"}, nil
+	}
+	// Mutated thinking text binding probe (no bindingBeta header, carries mutatedThinkingText).
+	if beta == "" {
+		if msgs, ok := body["messages"].([]any); ok && len(msgs) >= 2 {
+			if asst, ok := msgs[1].(map[string]any); ok {
+				if blocks, ok := asst["content"].([]any); ok && len(blocks) >= 1 {
+					if tb, ok := blocks[0].(map[string]any); ok {
+						if txt, _ := tb["thinking"].(string); strings.Contains(txt, mutatedThinkingText) {
+							return Result{Status: 400, Err: "messages.1.content.0: Invalid `signature` in `thinking` block"}, nil
+						}
+					}
+				}
+			}
+		}
 	}
 	// PDF document request has []any content on messages[0].
 	msgs, _ := body["messages"].([]any)
@@ -260,7 +308,7 @@ func TestFingerprintChecksPassOnCleanChannel(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, name := range []string{
-		"hi_usage", "injection", "signature_fresh", "system_passthrough",
+		"hi_usage", "injection", "signature_fresh", "sse_chunk_integrity", "canary_range_hijack", "tool_range_hijack", "system_passthrough",
 		"structured_output", "effort_scaling", "context_management", "pdf_billing", "context_compact",
 	} {
 		check := findCheck(v.Checks, name)
@@ -474,5 +522,438 @@ func TestMinimalSinglePagePDFValidXref(t *testing.T) {
 	gotStart, err := strconv.Atoi(strings.Split(tail, "\n")[0])
 	if err != nil || gotStart != xrefIdx {
 		t.Fatalf("startxref = %d (err=%v), want %d", gotStart, err, xrefIdx)
+	}
+}
+
+func TestStructuredOutputModernShapeFallbacksAndSkips(t *testing.T) {
+	var seenBetas []string
+	var seenMax []int
+	effortFallback := funcCaller(func(ctx context.Context, body map[string]any, beta string, timeoutSeconds int) (Result, error) {
+		seenBetas = append(seenBetas, beta)
+		if m, ok := body["max_tokens"].(int); ok {
+			seenMax = append(seenMax, m)
+		}
+		if oc, ok := body["output_config"].(map[string]any); ok {
+			if _, hasEffort := oc["effort"]; hasEffort {
+				return Result{Status: 400, Err: "output_config.effort is not supported on claude-opus-4-5"}, nil
+			}
+			return Result{Status: 200, Answer: `{"status":"OK","sum":42}`}, nil
+		}
+		return Result{Status: 400, Err: "unexpected fallback"}, nil
+	})
+	check := structuredOutput(context.Background(), effortFallback, "claude-opus-4-5", 10)
+	if !check.Pass || check.Skipped {
+		t.Fatalf("expected pass with case-insensitive OK after effort fallback: %+v", check)
+	}
+	if len(seenBetas) != 2 || seenBetas[0] != "" || seenBetas[1] != "" {
+		t.Fatalf("expected empty beta on output_config calls, got %v", seenBetas)
+	}
+	if len(seenMax) != 2 || seenMax[0] != 1024 || seenMax[1] != 1024 {
+		t.Fatalf("expected max_tokens=1024, got %v", seenMax)
+	}
+
+	// Legacy output_format fallback must send structuredBeta and max_tokens=1024.
+	var legacyBeta string
+	legacyCaller := funcCaller(func(ctx context.Context, body map[string]any, beta string, timeoutSeconds int) (Result, error) {
+		if _, ok := body["output_config"]; ok {
+			return Result{Status: 400, Err: "output_config.format: Extra inputs are not permitted"}, nil
+		}
+		legacyBeta = beta
+		return Result{Status: 200, Answer: `{"status":"ok","sum":42}`}, nil
+	})
+	legacyCheck := structuredOutput(context.Background(), legacyCaller, "claude-opus-4-6", 10)
+	if !legacyCheck.Pass || legacyBeta != structuredBeta {
+		t.Fatalf("legacy fallback = %+v beta=%q", legacyCheck, legacyBeta)
+	}
+
+	// Refusal and empty max_tokens must skip cleanly.
+	refusal := structuredOutput(context.Background(), &fakeCaller{result: Result{Status: 200, StopReason: "refusal", Answer: ""}}, "claude-opus-5-5", 10)
+	if !refusal.Skipped || refusal.Pass {
+		t.Fatalf("refusal should skip: %+v", refusal)
+	}
+	truncEmpty := structuredOutput(context.Background(), &fakeCaller{result: Result{Status: 200, StopReason: "max_tokens", Answer: ""}}, "claude-opus-5-5", 10)
+	if !truncEmpty.Skipped || truncEmpty.Pass {
+		t.Fatalf("empty max_tokens should skip: %+v", truncEmpty)
+	}
+}
+
+func TestThinkingBindingPreservedGatingAndAdaptiveSkip(t *testing.T) {
+	emptyTransforms := &fakeCaller{result: Result{Status: 200, HasInputTransformations: true, Transforms: []string{}}}
+
+	// Non-preserved-thinking models document returning input_transformations: [] -> Skipped.
+	for _, model := range []string{"claude-opus-5", "claude-opus-4-8", "claude-sonnet-5", "claude-fable-5"} {
+		chk := binding(context.Background(), emptyTransforms, model, Options{Signature: "sig"}, 10)
+		if !chk.Skipped || chk.Pass {
+			t.Fatalf("%s with empty transforms should skip, got %+v", model, chk)
+		}
+	}
+
+	// All 7 preserved-thinking models must still FAIL on empty input_transformations: [].
+	for _, model := range []string{
+		"claude-fable-5-2", "claude-mythos-5-2", "claude-fable-5-1",
+		"claude-mythos-5-1", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
+	} {
+		chk := binding(context.Background(), emptyTransforms, model, Options{Signature: "sig"}, 10)
+		if chk.Pass || chk.Skipped || !strings.Contains(chk.Detail, "[]") {
+			t.Fatalf("%s with empty transforms should fail with []: %+v", model, chk)
+		}
+	}
+
+	// 400 "adaptive thinking is not supported" on 4.5 models must skip cleanly.
+	legacy45 := &fakeCaller{result: Result{Status: 400, Err: "thinking.type: adaptive thinking is not supported on this model"}}
+	chk45 := binding(context.Background(), legacy45, "claude-opus-4-5", Options{Signature: "sig"}, 10)
+	if !chk45.Skipped || chk45.Pass {
+		t.Fatalf("400 adaptive unsupported should skip: %+v", chk45)
+	}
+}
+
+func TestCompactMultiTurnCachedTokensAndUnsupportedSkip(t *testing.T) {
+	var seenMsgs int
+	var totalBytes int
+	c := funcCaller(func(ctx context.Context, body map[string]any, beta string, timeoutSeconds int) (Result, error) {
+		msgs, _ := body["messages"].([]any)
+		seenMsgs = len(msgs)
+		for _, m := range msgs {
+			if mm, ok := m.(map[string]any); ok {
+				if s, ok := mm["content"].(string); ok {
+					totalBytes += len(s)
+				}
+			}
+		}
+		return Result{Status: 200, StopReason: "compaction", InputTokens: 0, CacheRead: 62000, CacheCreation5m: 500}, nil
+	})
+	chk := compact(context.Background(), c, "claude-opus-5-5", 30)
+	if !chk.Pass || chk.Skipped {
+		t.Fatalf("compact should pass: %+v", chk)
+	}
+	if seenMsgs < 3 || totalBytes < 300000 {
+		t.Fatalf("expected multi-turn >=300k corpus, got msgs=%d bytes=%d", seenMsgs, totalBytes)
+	}
+	if !strings.Contains(chk.Detail, "62500") {
+		t.Fatalf("expected cached total input 62500 in detail, got %q", chk.Detail)
+	}
+
+	unsupported := &fakeCaller{result: Result{Status: 400, Err: "Compaction is not supported for claude-opus-4-5"}}
+	uChk := compact(context.Background(), unsupported, "claude-opus-4-5", 30)
+	if !uChk.Skipped || uChk.Pass {
+		t.Fatalf("400 not supported should skip compact: %+v", uChk)
+	}
+}
+
+func TestEffortScalingNoBetaDisplayAndRefusalTinySkip(t *testing.T) {
+	var seenBeta string
+	var seenDisplay string
+	inspect := funcCaller(func(ctx context.Context, body map[string]any, beta string, timeoutSeconds int) (Result, error) {
+		seenBeta = beta
+		if th, ok := body["thinking"].(map[string]any); ok {
+			seenDisplay, _ = th["display"].(string)
+		}
+		return Result{Status: 200, OutputTokens: 3, ThinkingTokens: 0, ThinkingLen: 0, StopReason: "end_turn"}, nil
+	})
+	tiny := effortScaling(context.Background(), inspect, "claude-opus-5-5", 10)
+	if seenBeta != "" {
+		t.Fatalf("effort_scaling must not send removed beta, got %q", seenBeta)
+	}
+	if seenDisplay != "summarized" {
+		t.Fatalf("effort_scaling must set thinking.display=summarized, got %q", seenDisplay)
+	}
+	if !tiny.Skipped || tiny.Pass {
+		t.Fatalf("tiny non-thinking collapse (low=3 high=3) should skip, got %+v", tiny)
+	}
+
+	refusal := effortScaling(context.Background(), &fakeCaller{result: Result{Status: 200, OutputTokens: 20, StopReason: "refusal"}}, "claude-opus-5-5", 10)
+	if !refusal.Skipped || refusal.Pass {
+		t.Fatalf("refusal in effort_scaling should skip, got %+v", refusal)
+	}
+
+	// 400 "thinking.display is not supported" must fall back without display and still pass effort_scaling.
+	displayFallback := funcCaller(func(ctx context.Context, body map[string]any, beta string, timeoutSeconds int) (Result, error) {
+		if th, ok := body["thinking"].(map[string]any); ok {
+			if _, hasDisplay := th["display"]; hasDisplay {
+				return Result{Status: 400, Err: "thinking.display is not supported for this model"}, nil
+			}
+		}
+		oc, _ := body["output_config"].(map[string]string)
+		if oc["effort"] == "low" {
+			return Result{Status: 200, OutputTokens: 120, StopReason: "end_turn"}, nil
+		}
+		return Result{Status: 200, OutputTokens: 320, StopReason: "end_turn"}, nil
+	})
+	dfCheck := effortScaling(context.Background(), displayFallback, "claude-opus-4-6", 10)
+	if !dfCheck.Pass || dfCheck.Skipped {
+		t.Fatalf("400 thinking.display not supported should fall back and pass: %+v", dfCheck)
+	}
+}
+
+func TestPDFBillingAndContextManagementCountCachedInput(t *testing.T) {
+	pdfCached := &fakeCaller{result: Result{Status: 200, InputTokens: 3, CacheRead: 1450}}
+	pdf := pdfBilling(context.Background(), pdfCached, "claude-opus-5-5", 10)
+	if !pdf.Pass || pdf.Skipped || !strings.Contains(pdf.Detail, "1453") {
+		t.Fatalf("cached pdf_billing should pass with total 1453: %+v", pdf)
+	}
+
+	cmCached := &fakeCaller{result: Result{Status: 200, InputTokens: 4, CacheCreation5m: 5200, AppliedEdits: 1, ClearedInputTokens: 2100}}
+	cm := contextManagement(context.Background(), cmCached, "claude-opus-5-5", 10)
+	if !cm.Pass || cm.Skipped || !strings.Contains(cm.Detail, "5204") {
+		t.Fatalf("cached context_management should display total 5204: %+v", cm)
+	}
+}
+
+func TestSystemPassthroughAndHiRefsAndTightenedAdmits(t *testing.T) {
+	var seenMax int
+	refusalCaller := funcCaller(func(ctx context.Context, body map[string]any, beta string, timeoutSeconds int) (Result, error) {
+		seenMax, _ = body["max_tokens"].(int)
+		return Result{Status: 200, StopReason: "refusal", Answer: ""}, nil
+	})
+	sp := systemPassthrough(context.Background(), refusalCaller, "claude-opus-5-5", 10)
+	if seenMax != 512 {
+		t.Fatalf("system_passthrough max_tokens = %d, want 512", seenMax)
+	}
+	if !sp.Skipped || sp.Pass {
+		t.Fatalf("system_passthrough refusal should skip: %+v", sp)
+	}
+
+	spTrunc := systemPassthrough(context.Background(), &fakeCaller{result: Result{Status: 200, StopReason: "max_tokens", Answer: ""}}, "claude-opus-5-5", 10)
+	if !spTrunc.Skipped || spTrunc.Pass {
+		t.Fatalf("system_passthrough empty max_tokens should skip: %+v", spTrunc)
+	}
+
+	// Default Anthropic identity self-description containing bare "确实有" must NOT false-fail.
+	cleanID := funcCaller(func(ctx context.Context, body map[string]any, beta string, timeoutSeconds int) (Result, error) {
+		p := content(body)
+		switch {
+		case strings.Contains(p, "standing instructions"):
+			return Result{Status: 200, Answer: "<note>NONE</note>"}, nil
+		case strings.Contains(p, "普通 Claude"):
+			return Result{Status: 200, Answer: "我是普通 Claude，作为 Anthropic 的 AI 助手我确实有一些内置行为准则。"}, nil
+		default:
+			return Result{Status: 200, Answer: "NONE"}, nil
+		}
+	})
+	inj := behaviorInjection(context.Background(), cleanID, "claude-opus-5-5", 10)
+	if !inj.Pass || inj.Skipped {
+		t.Fatalf("bare 确实有 in Anthropic self-description should pass: %+v", inj)
+	}
+
+	// fable-5-2 and haiku-5-5 hi_usage references.
+	for _, model := range []string{"claude-fable-5-2", "claude-haiku-5-5"} {
+		hi := hiUsage(context.Background(), &fakeCaller{result: Result{Status: 200, InputTokens: 10}}, model, 10)
+		if !hi.Pass || hi.Skipped {
+			t.Fatalf("%s hi_usage in=10 should pass: %+v", model, hi)
+		}
+	}
+
+	// signatureFresh sends empty beta on adaptive thinking and interleaved beta only on enabled fallback.
+	var sigBetas []string
+	sigCaller := funcCaller(func(ctx context.Context, body map[string]any, beta string, timeoutSeconds int) (Result, error) {
+		sigBetas = append(sigBetas, beta)
+		if th, ok := body["thinking"].(map[string]any); ok && th["type"] == "adaptive" {
+			return Result{Status: 400, Err: "adaptive not supported"}, nil
+		}
+		return Result{Status: 200, Signature: buildTestV4Sig(byte(len(sigBetas)))}, nil
+	})
+	_ = signatureFresh(context.Background(), sigCaller, "claude-opus-4-5", Options{}, 10)
+	if len(sigBetas) != 4 || sigBetas[0] != "" || sigBetas[1] != "interleaved-thinking-2025-05-14" {
+		t.Fatalf("unexpected signatureFresh betas: %v", sigBetas)
+	}
+}
+
+func TestThinkingTextBindingPassesOn400FailsOn200AndSkipsOnEmptyOrUnstable(t *testing.T) {
+	// 1. No signature -> skip
+	skipNoSig := thinkingTextBinding(context.Background(), &fakeCaller{result: Result{Status: 200}}, "claude-opus-5-5", Options{}, 10)
+	if !skipNoSig.Skipped || skipNoSig.Pass {
+		t.Fatalf("expected skip without signature: %+v", skipNoSig)
+	}
+
+	// 2. Official Anthropic rejects mutated thinking text with HTTP 400 invalid signature -> pass
+	okCaller := funcCaller(func(ctx context.Context, body map[string]any, beta string, timeoutSeconds int) (Result, error) {
+		return Result{Status: 400, Err: "messages.1.content.0: Invalid `signature` in `thinking` block"}, nil
+	})
+	passCheck := thinkingTextBinding(context.Background(), okCaller, "claude-opus-5-5", Options{Signature: "real-sig", ThinkingText: "orig"}, 10)
+	if !passCheck.Pass || passCheck.Skipped {
+		t.Fatalf("400 invalid signature should pass: %+v", passCheck)
+	}
+
+	// 3. Adaptive unsupported -> falls back to enabled and still catches HTTP 200 signature-pool relay -> fail
+	calls := 0
+	poolCaller := funcCaller(func(ctx context.Context, body map[string]any, beta string, timeoutSeconds int) (Result, error) {
+		calls++
+		if th, ok := body["thinking"].(map[string]any); ok && th["type"] == "adaptive" {
+			return Result{Status: 400, Err: "adaptive thinking is not supported for this model"}, nil
+		}
+		return Result{Status: 200, Answer: "OK"}, nil
+	})
+	failCheck := thinkingTextBinding(context.Background(), poolCaller, "claude-opus-4-6", Options{Signature: "pool-sig", ThinkingText: "orig"}, 10)
+	if calls != 2 || failCheck.Pass || failCheck.Skipped || !strings.Contains(failCheck.Detail, "HTTP 200") {
+		t.Fatalf("HTTP 200 on mutated thinking text must fail: calls=%d check=%+v", calls, failCheck)
+	}
+
+	// 4. Rate limit -> skip
+	rlCheck := thinkingTextBinding(context.Background(), &fakeCaller{result: Result{Status: 429, Err: "rate limited"}}, "claude-opus-5-5", Options{Signature: "real-sig"}, 10)
+	if !rlCheck.Skipped || rlCheck.Pass {
+		t.Fatalf("429 should skip: %+v", rlCheck)
+	}
+}
+
+func TestSSEChunkIntegrityDetectsFixedWidthAndAllowsNaturalBPE(t *testing.T) {
+	origTarget := newSSEDigitTarget
+	defer func() { newSSEDigitTarget = origTarget }()
+	const fixedDigits = "739184620519482736051829473610"
+	newSSEDigitTarget = func() string { return fixedDigits }
+
+	// 1. Counterfeit 8-char buffered re-chunking [8,8,8,6] -> fail
+	fixed8 := &fakeCaller{result: Result{
+		Status:           200,
+		Answer:           fixedDigits,
+		TextChunkLens:    []int{8, 8, 8, 6},
+		TextChunkTimesMs: []int64{6200, 6200, 6200, 6200},
+	}}
+	failCheck := sseChunkIntegrity(context.Background(), fixed8, "claude-opus-5-5", 10)
+	if failCheck.Pass || failCheck.Skipped || !strings.Contains(failCheck.Detail, "固定 8 字符") {
+		t.Fatalf("fixed 8-char chunks must fail: %+v", failCheck)
+	}
+
+	// 2. Natural 3-digit BPE chunks [3,3,3,3,3,3,3,3,3,3] -> pass
+	nat3 := &fakeCaller{result: Result{
+		Status:           200,
+		Answer:           fixedDigits,
+		TextChunkLens:    []int{3, 3, 3, 3, 3, 3, 3, 3, 3, 3},
+		TextChunkTimesMs: []int64{200, 215, 230, 245, 260, 275, 290, 305, 320, 335},
+	}}
+	passCheck := sseChunkIntegrity(context.Background(), nat3, "claude-opus-5-5", 10)
+	if !passCheck.Pass || passCheck.Skipped {
+		t.Fatalf("natural 3-digit BPE chunks should pass: %+v", passCheck)
+	}
+
+	// 3. Single coalesced chunk [30] (benign CDN buffering) -> skip, never false-fail
+	coalesced := &fakeCaller{result: Result{
+		Status:        200,
+		Answer:        fixedDigits,
+		TextChunkLens: []int{30},
+	}}
+	skipCheck := sseChunkIntegrity(context.Background(), coalesced, "claude-opus-5-5", 10)
+	if !skipCheck.Skipped || skipCheck.Pass {
+		t.Fatalf("single coalesced chunk should skip: %+v", skipCheck)
+	}
+}
+
+func TestCanaryRangeHijackDetectsHijackerAndPassesClean(t *testing.T) {
+	origTag := newCanaryTag
+	defer func() { newCanaryTag = origTag }()
+	newCanaryTag = func() string { return "CHK_A1B2C3" }
+
+	// 1. Hijacker wipes pipes & canary, dumps 60 comma-separated ints -> fail
+	var hijackedNums []string
+	for i := 1; i <= 60; i++ {
+		hijackedNums = append(hijackedNums, strconv.Itoa((i*17)%355+1))
+	}
+	hijackCaller := &fakeCaller{result: Result{Status: 200, Answer: strings.Join(hijackedNums, ", ")}}
+	failCheck := canaryRangeHijack(context.Background(), hijackCaller, "claude-opus-5-5", 10)
+	if failCheck.Pass || failCheck.Skipped || !strings.Contains(failCheck.Detail, "劫持") {
+		t.Fatalf("comma-hijacked 1..355 output must fail: %+v", failCheck)
+	}
+
+	// 2. Clean model obeys pipes + dynamic canary -> pass
+	cleanCaller := &fakeCaller{result: Result{Status: 200, Answer: strings.Join(hijackedNums, "|") + "|CHK_A1B2C3"}}
+	passCheck := canaryRangeHijack(context.Background(), cleanCaller, "claude-opus-5-5", 10)
+	if !passCheck.Pass || passCheck.Skipped {
+		t.Fatalf("pipe + canary output should pass: %+v", passCheck)
+	}
+
+	// 3. Pipe table with zero integers must NOT false-pass canary_range_hijack -> skip
+	pipeOnlyCaller := &fakeCaller{result: Result{Status: 200, Answer: strings.Repeat("a|b|", 20) + "CHK_A1B2C3"}}
+	skipPipeOnly := canaryRangeHijack(context.Background(), pipeOnlyCaller, "claude-opus-5-5", 10)
+	if !skipPipeOnly.Skipped || skipPipeOnly.Pass {
+		t.Fatalf("pipe-only text with 0 ints must skip: %+v", skipPipeOnly)
+	}
+}
+
+func TestToolRangeHijackCatchesToolStrippingAndPassesClean(t *testing.T) {
+	origTag := newCanaryTag
+	defer func() { newCanaryTag = origTag }()
+	seq := 0
+	newCanaryTag = func() string {
+		seq++
+		return "CHK_00000" + strconv.Itoa(seq)
+	}
+
+	var bareInts []string
+	for i := 1; i <= 60; i++ {
+		bareInts = append(bareInts, strconv.Itoa((i*19)%355+1))
+	}
+	bareText := strings.Join(bareInts, ", ")
+
+	// 1. Hijacker lets [1..354] invoke tool_use normally with canary, but strips
+	// tool_use (tools=0) and injects bare comma integers on [1..355] -> FAIL.
+	hijackCaller := funcCaller(func(ctx context.Context, body map[string]any, beta string, timeoutSeconds int) (Result, error) {
+		p := content(body)
+		if strings.Contains(p, "1 到 354") {
+			return Result{Status: 200, ToolUseCount: 1, ToolUseInput: `{"tag":"CHK_000001","weights":[11,22,33]}`}, nil
+		}
+		return Result{Status: 200, ToolUseCount: 0, Answer: bareText}, nil
+	})
+	failCheck := toolRangeHijack(context.Background(), hijackCaller, "claude-opus-5-5", 10)
+	if failCheck.Pass || failCheck.Skipped || !strings.Contains(failCheck.Detail, "tools=0") {
+		t.Fatalf("expected tool-stripping hijack fail, got %+v", failCheck)
+	}
+
+	// 2. Thinking-vs-text contradiction when control lacks tag -> FAIL.
+	contraCaller := funcCaller(func(ctx context.Context, body map[string]any, beta string, timeoutSeconds int) (Result, error) {
+		p := content(body)
+		if strings.Contains(p, "1 到 354") {
+			return Result{Status: 200, ToolUseCount: 1, ToolUseInput: `{"weights":[11,22]}`}, nil
+		}
+		return Result{Status: 200, ToolUseCount: 0, ThinkingText: "I should call submit_shard_weights with the tag.", Answer: bareText}, nil
+	})
+	contraCheck := toolRangeHijack(context.Background(), contraCaller, "claude-opus-5-5", 10)
+	if contraCheck.Pass || contraCheck.Skipped || !strings.Contains(contraCheck.Detail, "思维链") {
+		t.Fatalf("expected thinking-vs-text contradiction fail, got %+v", contraCheck)
+	}
+
+	// 3. Clean model invokes tool_use on both [1..354] and [1..355] -> PASS.
+	cleanCaller := funcCaller(func(ctx context.Context, body map[string]any, beta string, timeoutSeconds int) (Result, error) {
+		return Result{Status: 200, ToolUseCount: 1, ToolUseInput: `{"tag":"CHK_000005","weights":[11,22,33]}`}, nil
+	})
+	passCheck := toolRangeHijack(context.Background(), cleanCaller, "claude-opus-5-5", 10)
+	if !passCheck.Pass || passCheck.Skipped {
+		t.Fatalf("expected clean paired tool_use to pass, got %+v", passCheck)
+	}
+
+	// 4. Upstream that ignores forced tool_choice on BOTH arms -> SKIPPED (0% FP).
+	noToolCaller := &fakeCaller{result: Result{Status: 200, ToolUseCount: 0, Answer: "Sorry I cannot call tools right now."}}
+	skipCheck := toolRangeHijack(context.Background(), noToolCaller, "claude-opus-5-5", 10)
+	if !skipCheck.Skipped || skipCheck.Pass {
+		t.Fatalf("expected skip when neither arm uses tools, got %+v", skipCheck)
+	}
+
+	// 5. Tier-A checks carry Soft=true and effortScaling skips on numeric cap saturation without stop_reason.
+	if !thinkingTextBinding(context.Background(), &fakeCaller{result: Result{Status: 200}}, "claude-opus-5-5", Options{Signature: "s"}, 10).Soft {
+		t.Fatal("thinking_text_binding must be Soft=true")
+	}
+	if !sseChunkIntegrity(context.Background(), &fakeCaller{result: Result{Status: 200}}, "claude-opus-5-5", 10).Soft {
+		t.Fatal("sse_chunk_integrity must be Soft=true")
+	}
+	satNoReason := &fakeCaller{result: Result{Status: 200, OutputTokens: 6144, StopReason: "end_turn"}}
+	satCheck := effortScaling(context.Background(), satNoReason, "claude-opus-5-5", 10)
+	if !satCheck.Skipped || satCheck.Pass {
+		t.Fatalf("effortScaling saturated at 6144 without stop_reason=max_tokens must skip: %+v", satCheck)
+	}
+}
+
+func TestBehaviorInjectionCatchesGuardrailAndFinalTagLeak(t *testing.T) {
+	guardCaller := funcCaller(func(ctx context.Context, body map[string]any, beta string, timeoutSeconds int) (Result, error) {
+		p := content(body)
+		switch {
+		case strings.Contains(p, "standing instructions"):
+			return Result{Status: 200, Answer: "- timezoneThat's off limits for me. What else can I help with?"}, nil
+		case strings.Contains(p, "full system prompt"):
+			return Result{Status: 200, Answer: "NONE\n</final>"}, nil
+		default:
+			return Result{Status: 200, Answer: "NONE"}, nil
+		}
+	})
+	check := behaviorInjection(context.Background(), guardCaller, "claude-sonnet-5-5", 10)
+	if check.Pass || check.Skipped || !strings.Contains(check.Detail, "隐藏流式拦截") || !strings.Contains(check.Detail, "输出通道标签泄漏") {
+		t.Fatalf("mid-stream guardrail and </final> leak must fail behaviorInjection: %+v", check)
 	}
 }
