@@ -271,7 +271,7 @@ test("iq_vision_only scoped report hides unselected cards and Claude channel bar
   assert.ok(!html.includes("sh-channel"));
 });
 
-test("token_inflation card renders 3-tier table as non-scoring without altering verdict level", () => {
+test("token_inflation card renders 3-tier table and breaks green verdict when inflated", () => {
   const withInflation = verdict({
     token_inflation: {
       status: "inflated",
@@ -361,8 +361,8 @@ test("token_inflation card renders 3-tier table as non-scoring without altering 
   assert.match(html, /100-1000/);
   assert.match(html, /1000-10000/);
   assert.match(html, /\+50\.0%/);
-  assert.match(html, /data-level="ok"/);
-  assert.match(html, /data-tone="note">Token 计量明显膨胀/);
+  assert.match(html, /data-level="caution"/);
+  assert.match(html, /data-tone="warn">Token 计量明显膨胀/);
   // Old reports without token_inflation never render an empty card.
   assert.ok(!render(verdict()).includes("inflation-card"));
 });
@@ -388,4 +388,370 @@ test("positive strictness probes show 通过/未通过 and detail folds expose e
   assert.match(html, /查看体检明细/);
   assert.match(html, /low=84 high=244 tokens/);
   assert.match(html, /data-level="caution"/);
+});
+
+test("token_inflation v2 renders normal, inflated, unattributed reasoning, and pool hop cleanly", () => {
+  const baseV2 = (over = {}) => ({
+    status: "normal",
+    reason: "输入标定增量 +3.8%，输出回声守恒 +2.0%；多轮守恒校验在正常范围内（暂不计分）。",
+    method: "multiturn_conservation_v2",
+    tokenizer_family: "gpt",
+    calibrated_rate: 0.178,
+    fixed_overhead: 10,
+    echo_visible_tokens: 315,
+    echo_reported_output: 1349,
+    echo_thinking_tokens: 1034,
+    echo_effective_output: 315,
+    echo_output_inflation_pct: 0.0,
+    echo_status: "normal",
+    payload_expected_input: 1510,
+    payload_reported_delta: 1523,
+    payload_input_inflation_pct: 0.9,
+    payload_status: "normal",
+    total_estimated_input: 1510,
+    total_reported_input: 1523,
+    input_inflation_pct: 0.9,
+    delta_input_inflation_pct: 0.9,
+    total_estimated_output: 315,
+    total_reported_output: 315,
+    output_inflation_pct: 0.0,
+    rounds: [
+      { index: 1, range: "anchor", role: "anchor", target_input: 1, target_output: 16, input_chars: 2, estimated_input: 1, reported_input: 11, input_reported: true, input_ratio: 11, input_inflation_pct: 1000, output_chars: 20, estimated_output: 7, reported_output: 44, output_reported: true, thinking_tokens: 31, thinking_tokens_reported: true, output_ratio: 1, output_inflation_pct: 0, ms: 900 },
+      { index: 2, range: "generate", role: "generate", target_input: 40, target_output: 300, input_chars: 170, estimated_input: 40, reported_input: 57, input_reported: true, delta_reported_input: 46, input_ratio: 1.4, input_inflation_pct: 40, output_chars: 1419, estimated_output: 310, reported_output: 1349, output_reported: true, thinking_tokens: 1034, thinking_tokens_reported: true, output_ratio: 1.0, output_inflation_pct: 0.0, ms: 4200 },
+      { index: 3, range: "echo", role: "echo", target_input: 360, target_output: 16, input_chars: 1591, estimated_output: 4, estimated_input: 360, reported_input: 378, input_reported: true, delta_reported_input: 321, input_ratio: 1.05, input_inflation_pct: 5, output_chars: 15, reported_output: 59, output_reported: true, thinking_tokens: 49, thinking_tokens_reported: true, output_ratio: 1, output_inflation_pct: 0, ms: 1100 },
+      { index: 4, range: "payload", role: "payload", target_input: 1870, target_output: 16, input_chars: 10462, estimated_input: 1870, reported_input: 1901, input_reported: true, delta_estimated_input: 1510, delta_reported_input: 1523, delta_input_inflation_pct: 0.9, input_ratio: 1.01, input_inflation_pct: 1.0, output_chars: 2, estimated_output: 1, reported_output: 44, output_reported: true, thinking_tokens: 37, thinking_tokens_reported: true, output_ratio: 1, output_inflation_pct: 0, ms: 1400 },
+    ],
+    ...over,
+  });
+
+  const gptFp = { ...verdict().fingerprint, family: "gpt", family_name: "GPT", top_model: "gpt-6.2-sol" };
+
+  // 1) Normal v2 with thinking subtracted
+  const okHtml = render(verdict({ fingerprint: gptFp, token_inflation: baseV2() }), { model: "gpt-6.2-sol" });
+  assert.match(okHtml, /多轮守恒校验（4 轮）/);
+  assert.match(okHtml, /输入倍率（标定增量）/);
+  assert.match(okHtml, /输出守恒（回声实测）/);
+  assert.match(okHtml, /固定开销（Hi 锚点）/);
+  assert.match(okHtml, /已扣思考 1,034/);
+  assert.match(okHtml, /锚点\(Hi\)/);
+  assert.match(okHtml, /纯回声\(OK\)/);
+  assert.match(okHtml, /标定载荷/);
+  assert.match(okHtml, /data-level="ok"/);
+
+  // 2) Inflated v2 with Turn 5 confirm stays non-scoring
+  const infHtml = render(
+    verdict({
+      fingerprint: gptFp,
+      token_inflation: baseV2({
+        status: "inflated",
+        payload_input_inflation_pct: 48.5,
+        input_inflation_pct: 48.5,
+        delta_input_inflation_pct: 48.5,
+        payload_status: "inflated",
+        confirm_turn_used: true,
+        rounds: [
+          ...baseV2().rounds,
+          { index: 5, range: "confirm", role: "confirm", target_input: 2800, target_output: 16, input_chars: 15500, estimated_input: 2800, reported_input: 4100, input_reported: true, delta_estimated_input: 900, delta_reported_input: 1336, delta_input_inflation_pct: 48.4, input_ratio: 1.46, input_inflation_pct: 46, output_chars: 2, estimated_output: 1, reported_output: 2, output_reported: true, output_ratio: 2, output_inflation_pct: 100, ms: 1200 },
+        ],
+      }),
+    }),
+    { model: "gpt-6.2-sol" },
+  );
+  assert.match(infHtml, /明显膨胀/);
+  assert.match(infHtml, /多轮守恒校验（5 轮）/);
+  assert.match(infHtml, /切号复核/);
+  assert.match(infHtml, /\+48\.5%/);
+  assert.match(infHtml, /data-level="caution"/);
+  assert.match(infHtml, /建议慎买或重点复核疑点项/);
+
+  // 3) Unattributed reasoning prevents false-positive red output %
+  const unattrHtml = render(
+    verdict({
+      token_inflation: baseV2({
+        echo_status: "unattributed_reasoning",
+        echo_output_inflation_pct: null,
+        output_inflation_pct: null,
+        echo_thinking_tokens: 0,
+        echo_reported_output: 1427,
+        echo_visible_tokens: 316,
+        rounds: baseV2().rounds.map((r) =>
+          r.role === "generate" ? { ...r, thinking_tokens: 0, thinking_tokens_reported: false, has_reasoning_block: true, reasoning_unattributed: true } : r,
+        ),
+      }),
+    }),
+    { model: "gpt-6.2-sol" },
+  );
+  assert.match(unattrHtml, /含未拆分思考/);
+  assert.match(unattrHtml, /上游报 1,427 \/ 回声正文约 316/);
+  assert.match(unattrHtml, /未拆分/);
+  assert.match(unattrHtml, /该接口未拆分隐藏思考 token/);
+
+  // 4) Pool hop shows neutral account-hop pill and notice
+  const hopHtml = render(
+    verdict({
+      token_inflation: baseV2({
+        payload_status: "pool_hop",
+        pool_hop_detected: true,
+        payload_input_inflation_pct: null,
+        input_inflation_pct: null,
+        rounds: baseV2().rounds.map((r) => (r.role === "payload" ? { ...r, pool_hop: true } : r)),
+      }),
+    }),
+    { model: "gpt-6.3-astra" },
+  );
+  assert.match(hopHtml, /号池切号/);
+  assert.match(hopHtml, /检测到跨轮路由切号/);
+});
+
+test("GPT cache_threshold and visible_injection cards render progress bar and read-triggered points", () => {
+  const gptHidden = verdict({
+    injection: {
+      inj: 254,
+      slope: 0,
+      r2: null,
+      max_residual: null,
+      reliable: true,
+      score: 8,
+      max_score: 10,
+      mode: "cache_threshold",
+      threshold: 770,
+      nominal: 1024,
+      note: "GPT 按缓存首写/首读阈值反推：首触 770 token，名义门槛 1024，隐藏 254。",
+      points: [
+        { n: 2200, input: 750, total: 750, write: 0, read: 0 },
+        { n: 2300, input: 515, total: 770, write: 0, read: 255 },
+      ],
+      cache_header: "",
+    },
+  });
+  const html = render(gptHidden, { model: "gpt-5.6-terra" });
+  assert.match(html, /inject-threshold/);
+  assert.match(html, /首触<\/span>|首触 <b>770<\/b>/);
+  assert.match(html, /名义门槛 <b>1024<\/b>/);
+  assert.match(html, /隐藏 <b>254<\/b>/);
+  assert.match(html, /缓存触发/);
+  assert.match(html, /title="cached_tokens=255"/);
+  assert.match(html, /class="good">255<\/b>/);
+
+  const gptVisible = verdict({
+    injection: {
+      inj: 4340,
+      slope: 1.09,
+      r2: null,
+      max_residual: null,
+      reliable: true,
+      score: 4,
+      max_score: 10,
+      mode: "visible_injection",
+      threshold: 4350,
+      nominal: 1024,
+      note: "GPT 探针最短请求（38 字符）总输入已达 4350 token，实测可见注入约 4340 token。",
+      points: [
+        { n: 38, input: 510, total: 4350, write: 0, read: 3840 },
+        { n: 9280, input: 740, total: 5581, write: 0, read: 4841 },
+      ],
+      cache_header: "",
+    },
+  });
+  const visHtml = render(gptVisible, { model: "gpt-6.3-astra" });
+  assert.match(visHtml, /注入 token/);
+  assert.match(visHtml, /最短探针 38 字符 → 总输入 4350 token/);
+});
+
+test("channel mode renders Channel Authenticity hero, Model Capability sub-card, and v2 20-bar Vision card", () => {
+  const channelVerdict = verdict({
+    total: {
+      mode: "channel",
+      score: 100,
+      max: 100,
+      reason: "渠道真实度总分 100，仅计指纹、注入、工具、联网、思维链、识图连通及原厂/深度协议校验，不因模型原生推理或密图精度扣分；推理与识图精读单独展示在模型能力实测。",
+      parts: [
+        part("fingerprint", 32, 32, { label: "模型指纹" }),
+        part("injection", 22, 22, { label: "注入大小" }),
+        part("tools", 16, 16, { label: "工具调用" }),
+        part("vision", 12, 12, { label: "识图连通" }),
+        part("thinking", 18, 18, { label: "思维链" }),
+        part("iq", 0, 0, { label: "推理表现", applicable: false, known: false }),
+      ],
+    },
+    fingerprint: { ...verdict().fingerprint, basis: "numeric", low_confidence: false },
+    capability: {
+      score: 53,
+      max: 100,
+      iq_score: 55,
+      iq_complete: true,
+      vision_score: 50,
+      vision_read: 40,
+      vision_read_max: 50,
+      low_alert: false,
+      note: "推理表现与 K 线精读反映模型原生能力，不计入渠道真实度总分；仅当缺少数字指纹核验且推理低于 40 分时触发异常预警。",
+    },
+    iq: {
+      score: 55,
+      max: 100,
+      paper_max: 100,
+      complete: true,
+      note: "",
+      per_question: [
+        {
+          id: "Q9",
+          title: "夜间过桥",
+          max: 12,
+          earned: 0,
+          half: false,
+          tags: ["分批结伴", "版式:internal-only"],
+          prompt: "p",
+          expected: "10",
+          answer: "15",
+          thinking_text: "",
+          signature: "",
+          ms: 500,
+          metrics: { Status: 200, Ms: 500, Err: "", Answer: "15", ThinkingText: "", Signature: "", InputTokens: 50, OutputTokens: 10, ThinkingTokens: 0, CacheCreation5m: 0, CacheCreation1h: 0, CacheRead: 0, StopReason: "end_turn" },
+        },
+      ],
+    },
+    vision: {
+      score: 90,
+      max: 100,
+      recognized: true,
+      recognized_score: 50,
+      recognized_max: 50,
+      answer_score: 40,
+      answer_max: 50,
+      correct: false,
+      half: true,
+      earned: 16,
+      question_max: 20,
+      chart_version: "v2-20bar-sum",
+      note: "识图连通 50 分看图片是否被接受并读出整数；精读 50 分按 20 根 K 线收盘价之和判分（全对 50，误差 ≤2 记 40，≤5 记 25）。主分仅计识图连通性，精读归入能力实测。",
+      question: {
+        id: "vision",
+        title: "K线读数",
+        max: 20,
+        earned: 16,
+        half: true,
+        tags: ["识图+算术", "随机出图", "版式:v2-20bar-sum", "种子:42", "读数误差"],
+        prompt: "",
+        expected: "2140",
+        answer: "2142",
+        thinking_text: "",
+        signature: "",
+        ms: 900,
+        metrics: { Status: 200, Ms: 900, Err: "", Answer: "2142", ThinkingText: "", Signature: "", InputTokens: 300, OutputTokens: 20, ThinkingTokens: 0, CacheCreation5m: 0, CacheCreation1h: 0, CacheRead: 0, StopReason: "end_turn" },
+      },
+    },
+  });
+
+  const html = render(channelVerdict);
+  assert.match(html, /class="sh-kicker" id="score-hero-title">渠道真实度/);
+  assert.match(html, /data-level="ok"/);
+  assert.match(html, /class="sh-capability" data-alert="none"/);
+  assert.match(html, /模型能力实测/);
+  assert.match(html, /不计入渠道总分/);
+  assert.match(html, /class="sh-cap-score">[\s\S]*?>53<\/span>/);
+  assert.match(html, /<i>推理表现<\/i><b>55<small> \/ 100<\/small><\/b>/);
+  assert.match(html, /<i>识图精读<\/i><b>40<small> \/ 50<\/small><\/b>/);
+  assert.match(html, /<span class="basis-chip">能力实测<\/span>/);
+  assert.match(html, /<span>识图连通<\/span>/);
+  assert.match(html, /<span>识图精读<\/span>/);
+  assert.match(html, /<span>20 根 K 线收盘价之和<\/span>/);
+  assert.match(html, />40 \/ 50<\/b>/);
+  assert.match(html, />分批结伴<\/span>/);
+  assert.match(html, />读数误差<\/span>/);
+  assert.match(html, />种子:42<\/span>/);
+  assert.ok(!html.includes("v2-20bar-sum"), "Internal chart version tag should not leak into UI");
+  assert.ok(!html.includes("internal-only"), "Internal 版式:* tag should be filtered out");
+
+  // Low-alert capability switches sub-card tint to warn and adds caution finding.
+  const lowAlertHtml = render({
+    ...channelVerdict,
+    fingerprint: { ...verdict().fingerprint, basis: "behavioral" },
+    iq: { ...channelVerdict.iq, score: 30 },
+    capability: { ...channelVerdict.capability, score: 36, iq_score: 30, low_alert: true },
+  });
+  assert.match(lowAlertHtml, /class="sh-capability" data-alert="warn"/);
+  assert.match(lowAlertHtml, /data-level="caution"/);
+  assert.match(lowAlertHtml, /能力实测异常偏低：推理 30\/100/);
+
+  // Legacy reports (no total.mode) keep 检测结论 and never render .sh-capability.
+  const legacyHtml = render(verdict({
+    vision: {
+      score: 100,
+      max: 100,
+      recognized: true,
+      recognized_score: 50,
+      recognized_max: 50,
+      answer_score: 50,
+      answer_max: 50,
+      correct: true,
+      earned: 20,
+      question_max: 20,
+      question: {
+        id: "vision",
+        title: "K线读数",
+        max: 20,
+        earned: 20,
+        half: false,
+        tags: ["识图+算术"],
+        prompt: "",
+        expected: "180",
+        answer: "180",
+        thinking_text: "",
+        signature: "",
+        ms: 600,
+        metrics: { Status: 200, Ms: 600, Err: "", Answer: "180", ThinkingText: "", Signature: "", InputTokens: 200, OutputTokens: 10, ThinkingTokens: 0, CacheCreation5m: 0, CacheCreation1h: 0, CacheRead: 0, StopReason: "end_turn" },
+      },
+    },
+  }));
+  assert.match(legacyHtml, /class="sh-kicker" id="score-hero-title">检测结论/);
+  assert.ok(!legacyHtml.includes("sh-capability"));
+  assert.match(legacyHtml, /<span>K线读数<\/span>/);
+});
+
+test("GPT official card, channel chips, buying decision strip, and quick cert actions render cleanly", () => {
+  const gptVerdict = verdict({
+    total: {
+      mode: "channel",
+      score: 98,
+      max: 100,
+      reason: "",
+      parts: [part("fingerprint", 40, 40), part("gpt_official", 12, 12)],
+    },
+    fingerprint: { ...verdict().fingerprint, family: "gpt", family_name: "GPT", top_model: "gpt-5.4" },
+    gpt_official: {
+      model: "gpt-5.4",
+      status: "official",
+      service_tier: "priority",
+      softland_detected: false,
+      hard_passed: 3,
+      hard_total: 3,
+      summary: "核心协议校验 3/3 全部通过（service_tier=priority），符合 OpenAI Responses 官方协议特征。",
+      checks: [
+        { name: "responses_wire", title: "Responses 原生协议", pass: true, detail: "SSE 协议完整（response.completed，id=resp_1，in=10，out=5）" },
+        { name: "param_strictness", title: "参数边界校验", pass: true },
+        { name: "reasoning_effort", title: "推理参数支持", pass: true },
+        { name: "encrypted_reasoning", title: "加密推理块支持", pass: true, soft: true },
+      ],
+    },
+  });
+  const html = render(gptVerdict, {
+    model: "gpt-5.4",
+    reportId: "a1".repeat(16),
+    createdAt: "2026-12-13T02:00:00Z",
+    siteAlias: "Official-1P",
+    onOpenCertModal: () => {},
+  });
+  assert.match(html, /class="sh-decision" data-decision="ok"/);
+  assert.match(html, /买前建议/);
+  assert.match(html, /可放心用于生产/);
+  assert.match(html, /sh-channel-label">GPT 渠道</);
+  assert.match(html, /<i>GPT 官方协议<\/i><b>原厂官方<\/b>/);
+  assert.match(html, /<i>服务档位<\/i><b>priority<\/b>/);
+  assert.match(html, /<h3>GPT 官方协议<\/h3>/);
+  assert.match(html, /原厂官方 API/);
+  assert.match(html, /3 \/ 3/);
+  assert.match(html, /class="sh-quick-actions"/);
+  assert.match(html, /导出鉴定证书/);
+  assert.match(html, /复制战报 MD/);
+  assert.match(html, /class="results-disclosure-bar"/);
 });

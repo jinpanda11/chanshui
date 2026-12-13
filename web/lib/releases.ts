@@ -6,6 +6,49 @@ const REFRESH_MS = 5 * 60 * 1000;
 
 export const FALLBACK_RELEASES: ReleaseItem[] = [
   {
+    tag: "v0.1.110",
+    title: "掺水？ v0.1.110",
+    published_at: "2026-12-12T17:50:00Z",
+    date: "2026-12-13",
+    url: "https://github.com/kiss-kedaya/chanshui/releases/tag/v0.1.110",
+    items: [
+      "官方鉴定证书 PNG 与扫码溯源验真：一图清晰展示全量能力板块与官方盖章，内置 HMAC-SHA256 签名二维码可扫码溯源核验（报告留存提至 30 天，同步上线 SVG 验真徽章、论坛战报 MD 与双站 PK）",
+      "新增 GPT 官方协议保真套件并全面反绕过与安全加固：修补 22 个孤儿指纹、取消行为回退白送满分、删除 IQ 自评、加限流与 15m 硬超时、库内剥离 PNG 瘦身 67%，首页升级 3 档预设与移动端首屏置顶",
+    ],
+  },
+  {
+    tag: "v0.1.109",
+    title: "掺水？ v0.1.109",
+    published_at: "2026-12-12T16:50:00Z",
+    date: "2026-12-13",
+    url: "https://github.com/kiss-kedaya/chanshui/releases/tag/v0.1.109",
+    items: [
+      "修复 Anthropic 官方 1P 两处兼容误伤与 Q6/Q8 正则误杀：补全 does not support 识别、effort/thinking 优先同协议重试（修复 haiku-4-5 联网误降级），以及 parseNum 精准提取 k1+k2=N 避免误抓 k1 下标",
+      "评分升级为「渠道真实度 + 模型能力实测」双口径：主分仅计真伪与渠道协议（含识图连通），推理与 20 根 K 线收盘价直接求和独立展示在能力实测副卡，老/轻模型官 Key 不再误扣渠道分",
+    ],
+  },
+  {
+    tag: "v0.1.108",
+    title: "掺水？ v0.1.108",
+    published_at: "2026-12-12T14:42:00Z",
+    date: "2026-12-12",
+    url: "https://github.com/kiss-kedaya/chanshui/releases/tag/v0.1.108",
+    items: [
+      "修复 GPT 注入探针非流式 429 与缓存抖动：全量切为 stream:true，热重放间隔提至 1200ms 并增 >=1024 二次防抖确认",
+    ],
+  },
+  {
+    tag: "v0.1.107",
+    title: "掺水？ v0.1.107",
+    published_at: "2026-12-12T14:20:00Z",
+    date: "2026-12-12",
+    url: "https://github.com/kiss-kedaya/chanshui/releases/tag/v0.1.107",
+    items: [
+      "官方客户端门控兼容：识别 HTTP 200/400/403 Claude Code 与 Codex 客户端限制，支持预检自适应模拟与探针补偿，杜绝误报零 token 作弊",
+      "GPT 1,024 缓存阈值反推注入与多轮守恒 Token 膨胀 v2：GPT 全系新增 1,024 门槛隐藏注入二分检测；Token 膨胀改用 Hi 锚点 + 纯回声守恒 + 分家族标定与隐藏思考免误报",
+    ],
+  },
+  {
     tag: "v0.1.106",
     title: "掺水？ v0.1.106",
     published_at: "2026-12-08T23:45:00Z",
@@ -155,6 +198,13 @@ export function formatShortReleaseDate(date: string): string {
 }
 
 const EN_RELEASE_SUMMARIES: Record<string, string[]> = {
+  "v0.1.108": [
+    "Fixed GPT cache-threshold injection probe: switched to stream:true to avoid non-stream 429 blocks, widened warm-read delay to 1200ms & added confirmation retry above 1,024 tokens",
+  ],
+  "v0.1.107": [
+    "Adaptive official client gate support: detects HTTP 200/400/403 Claude Code & Codex client gates with one-shot mimic retry, probe compensation & zero false replay anti-cheat",
+    "GPT 1,024-token cache-threshold injection & multi-turn conservation Token Inflation v2: binary-searches hidden GPT prefixes via 1,024 caching; Hi-anchor echo conservation with hidden-reasoning tolerance",
+  ],
   "v0.1.106": [
     "Fixed upstream fingerprint bank 16 MiB truncation: raised sync limit to 64 MiB & widened download timeout, restoring auto-sync for the latest lm-detector bank (+8 models)",
   ],

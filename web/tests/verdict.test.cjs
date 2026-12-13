@@ -631,3 +631,206 @@ test("presentedTotal keeps anti-cheat-zeroed injection at 0 even when effInj.ove
   assert.equal(res.score, 25);
   assert.equal(res.parts.find((p) => p.key === "injection").contribution, 0);
 });
+
+test("client_mimic adds neutral note without downgrading verdict level or score", () => {
+  const cc = reportVerdict(clean({ client_mimic: "claude_code" }), "match");
+  assert.equal(cc.level, "ok");
+  assert.equal(cc.tone, "ok");
+  assert.equal(cc.findings.length, 1);
+  assert.equal(cc.findings[0].tone, "note");
+  assert.equal(cc.findings[0].text, "上游限制官方 Claude Code，已自动启用兼容模拟完成检测");
+  assert.ok(cc.findings[0].text.length <= 60);
+
+  const ccChips = channelChips({ client_mimic: "claude_code" });
+  assert.equal(chip(ccChips, "mimic").label, "兼容模拟");
+  assert.equal(chip(ccChips, "mimic").value, "Claude Code");
+  assert.equal(chip(ccChips, "mimic").state, "info");
+
+  const codex = reportVerdict(clean({ client_mimic: "codex_cli" }), "match");
+  assert.equal(codex.level, "ok");
+  assert.equal(codex.findings[0].tone, "note");
+  assert.equal(codex.findings[0].text, "上游限制官方 Codex 客户端，已自动启用请求头模拟完成检测");
+  assert.ok(codex.findings[0].text.length <= 60);
+});
+
+test("channel mode decouples IQ warning from main score unless unverified and below 40", () => {
+  const channelBase = (over = {}) =>
+    clean({
+      total: {
+        mode: "channel",
+        score: 100,
+        max: 100,
+        reason: "",
+        parts: [
+          part("fingerprint", 32, 32),
+          part("injection", 22, 22),
+          part("tools", 16, 16),
+          part("vision", 12, 12),
+          part("thinking", 18, 18),
+        ],
+      },
+      fingerprint: { ...clean().fingerprint, basis: "numeric", low_confidence: false },
+      ...over,
+    });
+
+  // Authentic older/smaller model with iq=55 stays ok in channel mode with honest behavioral note.
+  const ok55 = reportVerdict(
+    channelBase({
+      fingerprint: { ...clean().fingerprint, basis: "behavioral" },
+      iq: { ...clean().iq, score: 55 },
+      capability: { score: 53, max: 100, iq_score: 55, vision_score: 50, vision_read: 0, vision_read_max: 50, low_alert: false },
+    }),
+    "match",
+  );
+  assert.equal(ok55.level, "ok");
+  assert.equal(ok55.tone, "ok");
+  assert.deepEqual(ok55.findings, [
+    { tone: "note", text: "当前模型未覆盖数字指纹，仅作行为参考" },
+  ]);
+
+  // iq=30 WITHOUT confirmed numeric match warns on capability anomaly (plus behavioral note).
+  const warn30 = reportVerdict(
+    channelBase({
+      fingerprint: { ...clean().fingerprint, basis: "behavioral" },
+      iq: { ...clean().iq, score: 30 },
+    }),
+    "match",
+  );
+  assert.equal(warn30.level, "caution");
+  assert.deepEqual(warn30.findings, [
+    { tone: "warn", text: "能力实测异常偏低：推理 {n}/100", vars: { n: 30 } },
+    { tone: "note", text: "当前模型未覆盖数字指纹，仅作行为参考" },
+  ]);
+
+  // iq=30 WITH confirmed numeric match stays ok.
+  const ok30Numeric = reportVerdict(
+    channelBase({
+      fingerprint: { ...clean().fingerprint, basis: "numeric", low_confidence: false },
+      iq: { ...clean().iq, score: 30 },
+      capability: { score: 38, max: 100, iq_score: 30, vision_score: 50, low_alert: false },
+    }),
+    "match",
+  );
+  assert.equal(ok30Numeric.level, "ok");
+  assert.deepEqual(ok30Numeric.findings, []);
+
+  // Explicit backend capability.low_alert=true still warns even if numeric flag matches.
+  const warnFlag = reportVerdict(
+    channelBase({
+      iq: { ...clean().iq, score: 30 },
+      capability: { score: 30, max: 100, iq_score: 30, low_alert: true },
+    }),
+    "match",
+  );
+  assert.equal(warnFlag.level, "caution");
+  assert.deepEqual(texts(warnFlag), ["能力实测异常偏低：推理 {n}/100"]);
+
+  // Errored IQ probes do not trigger capability warning.
+  const errIq = reportVerdict(
+    channelBase({
+      fingerprint: null,
+      iq: { ...clean().iq, score: 0, per_question: [{ id: "Q1", error: "timeout" }, { id: "Q2", error: "timeout" }] },
+    }),
+    "match",
+  );
+  assert.ok(!texts(errIq).includes("能力实测异常偏低：推理 {n}/100"));
+
+  // Legacy (no mode) and ability mode keep existing iq <= 60 warning.
+  assert.deepEqual(texts(reportVerdict(clean({ iq: { ...clean().iq, score: 55 } }), "match")), ["推理表现偏低：{n}/100"]);
+  const ability55 = reportVerdict(
+    clean({
+      total: { mode: "ability", score: 70, max: 100, reason: "", parts: [part("iq", 34, 62), part("vision", 36, 38)] },
+      iq: { ...clean().iq, score: 55 },
+    }),
+    "match",
+  );
+  assert.deepEqual(texts(ability55), ["推理表现偏低：{n}/100"]);
+});
+
+test("token_inflation=inflated breaks green verdict and upgrades to caution/warn", () => {
+  const inflated = reportVerdict(
+    clean({
+      token_inflation: {
+        status: "inflated",
+        reason: "明显膨胀",
+        total_estimated_input: 1000,
+        total_reported_input: 1500,
+        input_inflation_pct: 50.0,
+        total_estimated_output: 500,
+        total_reported_output: 750,
+        output_inflation_pct: 50.0,
+        rounds: [],
+      },
+    }),
+    "match",
+  );
+  assert.equal(inflated.level, "caution");
+  assert.equal(inflated.tone, "warn");
+  assert.equal(inflated.findings[0].tone, "warn");
+  assert.equal(inflated.findings[0].text, "Token 计量明显膨胀（输入 {inPct} / 输出 {outPct}，暂不计分）");
+});
+
+test("gpt_official chips, verdict findings, and errored tracking", () => {
+  const gptChips = (...args) => plain(scope.exports.gptChannelChips(...args));
+
+  const okVerdict = clean({
+    gpt_official: {
+      model: "gpt-5.4",
+      status: "official",
+      service_tier: "priority",
+      softland_detected: false,
+      hard_passed: 3,
+      hard_total: 3,
+      checks: [
+        { name: "responses_wire", title: "Responses 原生协议", pass: true },
+        { name: "param_strictness", title: "参数边界校验", pass: true },
+        { name: "reasoning_effort", title: "推理参数支持", pass: true },
+        { name: "encrypted_reasoning", title: "加密推理块支持", pass: true, soft: true },
+      ],
+    },
+  });
+  assert.equal(reportVerdict(okVerdict, "match").level, "ok");
+  const okChips = gptChips(okVerdict);
+  assert.equal(chip(okChips, "origin").value, "原厂官方");
+  assert.equal(chip(okChips, "origin").state, "ok");
+  assert.equal(chip(okChips, "tier").value, "priority");
+  assert.equal(chip(okChips, "wire").value, "通过");
+  assert.equal(chip(okChips, "bounds").value, "严格");
+  assert.equal(chip(okChips, "effort").value, "支持");
+  assert.equal(chip(okChips, "encrypted").value, "支持");
+
+  const softland = clean({
+    gpt_official: {
+      model: "gpt-5.4",
+      status: "unofficial",
+      softland_detected: true,
+      hard_passed: 1,
+      hard_total: 3,
+      checks: [
+        { name: "responses_wire", title: "Responses 原生协议", pass: true },
+        { name: "param_strictness", title: "参数边界校验", pass: false },
+      ],
+    },
+  });
+  const softRes = reportVerdict(softland, "match");
+  assert.equal(softRes.level, "caution");
+  assert.equal(softRes.findings[0].tone, "bad");
+  assert.match(softRes.findings[0].text, /HTTP 200 软着陆伪装/);
+  assert.equal(chip(gptChips(softland), "bounds").value, "200 软着陆");
+
+  const erroredGPT = reportVerdict(
+    clean({
+      total: {
+        mode: "channel",
+        score: 0,
+        max: 100,
+        reason: "",
+        parts: [part("gpt_official", 0, 100)],
+      },
+      gpt_official: { status: "unknown", hard_passed: 0, hard_total: 0, error: "upstream timeout" },
+    }),
+    "match",
+  );
+  assert.equal(erroredGPT.failed, 1);
+  assert.equal(erroredGPT.level, "unknown");
+});

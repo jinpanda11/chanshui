@@ -21,6 +21,7 @@ type Part struct {
 type Total struct {
 	Score  int    `json:"score"`
 	Max    int    `json:"max"`
+	Mode   string `json:"mode,omitempty"`
 	Parts  []Part `json:"parts"`
 	Reason string `json:"reason"`
 }
@@ -50,6 +51,8 @@ var sectionWeight = map[string]int{
 	"deepseek_official": 10,
 	// Kimi Vendor Verifier (KVV) contract suite (runs automatically on kimi-* / moonshot-* models).
 	"kimi_kvv": 10,
+	// GPT official protocol fidelity suite (runs automatically on GPT/Codex/o-series models).
+	"gpt_official": 10,
 }
 
 // Compose rescales applicable weights so they sum to 100, then scores each
@@ -60,7 +63,9 @@ func Compose(parts []Part) Total {
 	index := make([]int, 0, len(out))
 	for i := range out {
 		p := &out[i]
-		p.Weight = sectionWeight[p.Key]
+		if p.Weight <= 0 {
+			p.Weight = sectionWeight[p.Key]
+		}
 		if p.MaxPoints <= 0 {
 			p.MaxPoints = 1
 		}

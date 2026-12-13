@@ -69,6 +69,9 @@ type Options struct {
 	SignatureCapturedAt time.Time
 	ThinkingText        string
 	PriorUser           string
+	// ClaudeCodeMimic reports that the gateway is sending minimal official
+	// Claude Code headers and system blocks to pass an upstream client gate.
+	ClaudeCodeMimic bool
 }
 
 const (
@@ -93,8 +96,8 @@ func Run(ctx context.Context, c Caller, model, signature, priorUser string, time
 func RunWithOptions(ctx context.Context, c Caller, model string, opts Options, timeoutSeconds int) (Verdict, error) {
 	v := Verdict{Note: "深度体检跑渠道指纹（hi 用量、行为注入、现签/复签、system 透传）、反劫持与通道特征项（思维链正文绑定、流式分片特征、1..355 文本劫持、工具调用 1..355 劫持）及高级能力与 beta 项（结构化输出、effort 实效、上下文清理、PDF 按页计费、thinking 绑定、上下文压缩）。签名解码和协议严格性在常规检测里。"}
 	tasks := []func() Check{
-		func() Check { return hiUsage(ctx, c, model, timeoutSeconds) },
-		func() Check { return behaviorInjection(ctx, c, model, timeoutSeconds) },
+		func() Check { return hiUsageWithOptions(ctx, c, model, opts, timeoutSeconds) },
+		func() Check { return behaviorInjectionWithOptions(ctx, c, model, opts, timeoutSeconds) },
 		func() Check { return signatureFresh(ctx, c, model, opts, timeoutSeconds) },
 		func() Check { return thinkingTextBinding(ctx, c, model, opts, timeoutSeconds) },
 		func() Check { return sseChunkIntegrity(ctx, c, model, timeoutSeconds) },
@@ -171,6 +174,15 @@ func binding(ctx context.Context, c Caller, model string, opts Options, timeoutS
 		check.Detail = err.Error()
 		return check
 	}
+	if res.Status == 400 && !isAdaptiveThinkingUnsupported(res.Err) {
+		lower := strings.ToLower(res.Err)
+		if strings.Contains(lower, "effort") || strings.Contains(lower, "output_config") {
+			delete(body, "output_config")
+			if res2, err2 := c.PostMessagesRaw(ctx, body, bindingBeta, timeoutSeconds); err2 == nil {
+				res = res2
+			}
+		}
+	}
 	check.Status = res.Status
 	switch {
 	case res.Status != 200 && unstable(res.Status):
@@ -227,15 +239,20 @@ func runsThinkingPrefixCheck(model string) bool {
 	return false
 }
 
+func containsUnsupportedPhrase(lower string) bool {
+	return strings.Contains(lower, "not supported") ||
+		strings.Contains(lower, "does not support") ||
+		strings.Contains(lower, "doesn't support") ||
+		strings.Contains(lower, "unsupported")
+}
+
 func isAdaptiveThinkingUnsupported(errText string) bool {
 	lower := strings.ToLower(errText)
-	return strings.Contains(lower, "adaptive thinking is not supported") ||
-		(strings.Contains(lower, "adaptive") && (strings.Contains(lower, "not supported") || strings.Contains(lower, "unsupported")))
+	return strings.Contains(lower, "adaptive") && containsUnsupportedPhrase(lower)
 }
 
 func isCompactUnsupported(errText string) bool {
-	lower := strings.ToLower(errText)
-	return strings.Contains(lower, "not supported") || strings.Contains(lower, "unsupported")
+	return containsUnsupportedPhrase(strings.ToLower(errText))
 }
 
 func compact(ctx context.Context, c Caller, model string, timeoutSeconds int) Check {

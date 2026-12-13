@@ -1,27 +1,32 @@
 "use client";
-import { ReactNode } from "react";
+import { ReactNode, useRef, useState } from "react";
 import AnimatedNumber from "@/components/AnimatedNumber";
 import ResultSkeleton from "@/components/ResultSkeleton";
 import ConversationPanel, { trConvReason } from "@/components/ConversationPanel";
 import ErrorFold from "@/components/ErrorFold";
 import Hint from "@/components/Hint";
+import Icon from "@/components/Icon";
 import ScoreHero from "@/components/ScoreHero";
 import {
   effectiveClaudeDeepChecks,
   effectiveInjection,
-  fingerprintState,
   formatSigAgeParts,
   modelFamily,
   presentedTotal,
   probabilityVisible,
+  resolveFingerprintState,
   thinkingHasFreshSignature,
   thinkingHasStaleSignature,
 } from "@/lib/report-view";
-import { DetectVerdict, Probe, TokenInflationVerdict } from "@/lib/api";
+import { CertMeta, DetectVerdict, Probe, TokenInflationRound, TokenInflationVerdict } from "@/lib/api";
 import { translateError } from "@/lib/error-i18n";
-import { formatLocaleDate, useI18n } from "@/lib/i18n";
+import { formatLocaleDate, formatLocaleNumber, useI18n } from "@/lib/i18n";
 
 type Translator = (source: string, vars?: Record<string, string | number>) => string;
+
+function isInternalTag(tag: string): boolean {
+  return /^版式[:：]/.test(tag);
+}
 
 function trTag(tag: string, tr: Translator): string {
   const m = tag.match(/^(库存|实例|种子)[:：](.+)$/);
@@ -74,6 +79,16 @@ function trNote(note: string | undefined, tr: Translator): string | undefined {
       hidden: thresh[3],
     });
   }
+  const gptThresh = note.match(/^GPT 按缓存首写\/首读阈值反推：首触 (\d+) token，名义门槛 (\d+)，隐藏 (\d+)。(.*)$/);
+  if (gptThresh) {
+    const head = tr("GPT 按缓存首写/首读阈值反推：首触 {threshold} token，名义门槛 {nominal}，隐藏 {hidden}。", {
+      threshold: gptThresh[1],
+      nominal: gptThresh[2],
+      hidden: gptThresh[3],
+    });
+    const tail = gptThresh[4]?.trim();
+    return tail ? `${head} ${tr(tail)}` : head;
+  }
   const visInj = note.match(/^Claude 探针最短请求（(\d+) 字符）总输入已达 (\d+) token（首写 (\d+)），实测注入约 (\d+) token。$/);
   if (visInj) {
     return tr("Claude 探针最短请求（{chars} 字符）总输入已达 {total} token（首写 {threshold}），实测注入约 {inj} token。", {
@@ -81,6 +96,22 @@ function trNote(note: string | undefined, tr: Translator): string | undefined {
       total: visInj[2],
       threshold: visInj[3],
       inj: visInj[4],
+    });
+  }
+  const gptVisInj = note.match(/^GPT 探针最短请求（(\d+) 字符）总输入已达 (\d+) token(?:（首触 (\d+)）)?，实测可见注入约 (\d+) token。$/);
+  if (gptVisInj) {
+    if (gptVisInj[3]) {
+      return tr("GPT 探针最短请求（{chars} 字符）总输入已达 {total} token（首触 {threshold}），实测可见注入约 {inj} token。", {
+        chars: gptVisInj[1],
+        total: gptVisInj[2],
+        threshold: gptVisInj[3],
+        inj: gptVisInj[4],
+      });
+    }
+    return tr("GPT 探针最短请求（{chars} 字符）总输入已达 {total} token，实测可见注入约 {inj} token。", {
+      chars: gptVisInj[1],
+      total: gptVisInj[2],
+      inj: gptVisInj[4],
     });
   }
   const behFb = note.match(/^数字库没有该家族基线，已用行为库 (\d+) 个候选直接比对；最像 ([^（]+)（相似度 ([0-9.]+)%）。(.*)$/);
@@ -242,6 +273,31 @@ function inflationTone(value?: number | null): "good" | "warn" | "bad" | "muted"
   return "good";
 }
 
+function echoInflationTone(value?: number | null): "good" | "warn" | "bad" | "muted" {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "muted";
+  if (value >= 40) return "bad";
+  if (value >= 25) return "warn";
+  return "good";
+}
+
+function trInflationRole(row: TokenInflationRound, tr: Translator): string {
+  const role = row.role || row.range;
+  switch (role) {
+    case "anchor":
+      return tr("锚点(Hi)");
+    case "generate":
+      return tr("正文生成");
+    case "echo":
+      return tr("纯回声(OK)");
+    case "payload":
+      return tr("标定载荷");
+    case "confirm":
+      return tr("切号复核");
+    default:
+      return row.range;
+  }
+}
+
 function trInflationStatus(status: string | undefined, tr: Translator): { text: string; cls: string } {
   switch (status) {
     case "normal":
@@ -263,6 +319,28 @@ function trInflationReason(ti: TokenInflationVerdict, tr: Translator): string {
   if (reason.startsWith("目标域名命中已确认针对本站作假规则")) {
     return trAntiCheatSummary(reason, tr);
   }
+  if (ti.method === "multiturn_conservation_v2") {
+    const inPct =
+      ti.payload_status === "pool_hop"
+        ? tr("号池切号")
+        : fmtSignedPct(ti.payload_input_inflation_pct ?? ti.input_inflation_pct);
+    const outPct =
+      ti.echo_status === "unattributed_reasoning"
+        ? tr("含未拆分思考")
+        : ti.echo_status === "pool_hop"
+          ? tr("号池切号")
+          : fmtSignedPct(ti.echo_output_inflation_pct ?? ti.output_inflation_pct);
+    if (ti.status === "inflated") {
+      return tr("输入标定增量 {inPct}，输出回声守恒 {outPct}；存在明显 token 膨胀（暂不计分）。", { inPct, outPct });
+    }
+    if (ti.status === "elevated") {
+      return tr("输入标定增量 {inPct}，输出回声守恒 {outPct}；部分维度高于参考范围（暂不计分）。", { inPct, outPct });
+    }
+    if (ti.status === "normal") {
+      return tr("输入标定增量 {inPct}，输出回声守恒 {outPct}；多轮守恒校验在正常范围内（暂不计分）。", { inPct, outPct });
+    }
+    return tr(reason);
+  }
   const inPct = fmtSignedPct(ti.input_inflation_pct);
   const outPct = fmtSignedPct(ti.output_inflation_pct);
   if (ti.status === "inflated") {
@@ -280,7 +358,8 @@ function trInflationReason(ti: TokenInflationVerdict, tr: Translator): string {
 // One heading per kind of evidence, so a long report reads as chapters
 // instead of a flat pile of cards.
 function Group({ id, title, children }: { id: string; title: string; children: ReactNode }) {
-  const { t: tr, locale } = useI18n();
+  const { t: tr, lang, locale } = useI18n();
+  const fmtInt = (n: number) => formatLocaleNumber(n, lang, { maximumFractionDigits: 0 });
   return (
     <section className="result-group" aria-labelledby={id}>
       <h2 className="group-title" id={id}>
@@ -291,7 +370,8 @@ function Group({ id, title, children }: { id: string; title: string; children: R
   );
 }
 function ScoreShare({ verdict, part }: { verdict: DetectVerdict; part: string }) {
-  const { t: tr, locale } = useI18n();
+  const { t: tr, lang, locale } = useI18n();
+  const fmtInt = (n: number) => formatLocaleNumber(n, lang, { maximumFractionDigits: 0 });
   const row = verdict.total?.parts?.find((item) => item.key === part && item.applicable);
   if (!row) return null;
   return (
@@ -301,7 +381,8 @@ function ScoreShare({ verdict, part }: { verdict: DetectVerdict; part: string })
   );
 }
 function CardTitle({ title, label, text }: { title: string; label?: string; text?: string }) {
-  const { t: tr, locale } = useI18n();
+  const { t: tr, lang, locale } = useI18n();
+  const fmtInt = (n: number) => formatLocaleNumber(n, lang, { maximumFractionDigits: 0 });
   return (
     <div className="rc-title">
       <h3>{tr(title)}</h3>
@@ -310,7 +391,8 @@ function CardTitle({ title, label, text }: { title: string; label?: string; text
   );
 }
 function Details({ label, value }: { label: string; value: unknown }) {
-  const { t: tr, locale } = useI18n();
+  const { t: tr, lang, locale } = useI18n();
+  const fmtInt = (n: number) => formatLocaleNumber(n, lang, { maximumFractionDigits: 0 });
   return (
     <details className="fold">
       <summary>{tr(label)}</summary>
@@ -367,6 +449,7 @@ const ANTICHEAT_SECTION_LABEL: Record<string, string> = {
   vision: "识图能力",
   tools: "工具调用",
   web: "联网检测",
+  gpt_official: "GPT 官方协议",
 };
 
 function sigBytes(cls: string): string {
@@ -416,6 +499,11 @@ export default function ResultCards({
   showCache = false,
   probes,
   progress,
+  reportId,
+  createdAt,
+  cert,
+  siteAlias,
+  onOpenCertModal,
 }: {
   verdict: DetectVerdict;
   model?: string;
@@ -423,8 +511,16 @@ export default function ResultCards({
   showCache?: boolean;
   probes?: Probe[];
   progress?: { done: number; total: number };
+  reportId?: string;
+  createdAt?: string;
+  cert?: CertMeta | null;
+  siteAlias?: string;
+  onOpenCertModal?: () => void;
 }) {
-  const { t: tr, locale } = useI18n();
+  const { t: tr, lang, locale } = useI18n();
+  const resultsRef = useRef<HTMLDivElement>(null);
+  const [allExpanded, setAllExpanded] = useState(false);
+  const fmtInt = (n: number) => formatLocaleNumber(n, lang, { maximumFractionDigits: 0 });
   const a = v.injection,
     f = v.fingerprint,
     t = v.thinking,
@@ -438,18 +534,24 @@ export default function ResultCards({
   const claude = (model || "").toLowerCase().startsWith("claude-");
   const deepseek = (model || "").toLowerCase().includes("deepseek");
   const kimi = modelFamily(model || "") === "kimi";
+  const gpt = modelFamily(model || "") === "gpt";
   const dso = v.deepseek_official;
   const kvv = v.kimi_kvv;
+  const gpo = v.gpt_official;
   const cache = v.cache;
   const conversationCache = Boolean(v.conversation && cache?.samples?.length);
   const cacheSamples = cache?.samples ?? [];
   const cacheTransitions = cache?.transitions ?? [];
   const effInj = effectiveInjection(a);
-  const isClaudeScan = a?.mode === "cache_threshold" || a?.mode === "visible_injection";
+  const isThresholdScan = a?.mode === "cache_threshold" || a?.mode === "visible_injection";
   const isVisibleInjection = Boolean(effInj?.visible);
-  const injectionFirstWrite =
-    isClaudeScan && a?.points?.length
-      ? Math.min(...a.points.filter((point) => (point.write ?? 0) > 0).map((point) => point.n))
+  const injectionFirstTrigger =
+    isThresholdScan && a?.points?.length
+      ? Math.min(
+          ...a.points
+            .filter((point) => (point.write ?? 0) > 0 || (point.read ?? 0) > 0)
+            .map((point) => point.n),
+        )
       : null;
   const thirdCache = cacheSamples.length ? cacheSamples[cacheSamples.length - 1] : undefined;
   const previousCache = cacheSamples.length > 1 ? cacheSamples[cacheSamples.length - 2] : undefined;
@@ -478,13 +580,7 @@ export default function ResultCards({
   const behavioral = f?.basis === "behavioral";
   const sampleLimit =
     f?.sample_limit ?? (f?.confidence_reached === undefined ? 3 : 10);
-  const fpState =
-    !f || f.error || f.low_confidence
-      ? "match"
-      : fingerprintState(model || "", f.family || "", f.top_model || "", {
-          behavioral,
-          prob: f.top_prob,
-        });
+  const fpState = resolveFingerprintState(model || "", f);
   const diluted = fpState === "fake";
   const suspicious = fpState === "suspicious";
   const strictChecks = t?.strictness ?? [];
@@ -513,6 +609,9 @@ export default function ResultCards({
   const showKimiKVV =
     Boolean(kvv) ||
     (kimi && (!sectionSet || sectionSet.has("kimi_kvv")) && loading);
+  const showGPTOfficial =
+    Boolean(gpo) ||
+    (gpt && (!sectionSet || sectionSet.has("gpt_official")) && loading);
   const hasInflationProbe = Boolean(probes?.some((p) => p.id === "token_inflation"));
   const showTokenInflation =
     Boolean(inflation) ||
@@ -528,6 +627,7 @@ export default function ResultCards({
     showClaudeDeep ||
     showDeepSeekOfficial ||
     showKimiKVV ||
+    showGPTOfficial ||
     showTokenInflation;
   const showIQ = wantSection("iq") || Boolean(q);
   const showVision = Boolean(vision) || (wantSection("vision") && loading);
@@ -535,11 +635,46 @@ export default function ResultCards({
   const showWeb = wantSection("web") || Boolean(v.web);
   const showKnowledge = wantSection("knowledge") || Boolean(knowledge);
   const showAbilityGroup = showIQ || showVision || showTools || showWeb || showKnowledge;
+  function toggleAllDetails() {
+    const next = !allExpanded;
+    setAllExpanded(next);
+    const root = resultsRef.current;
+    if (!root) return;
+    root.querySelectorAll<HTMLDetailsElement>("details.fold").forEach((el) => {
+      el.open = next;
+    });
+  }
   return (
     <div
+      ref={resultsRef}
       className={"results " + (loading ? "results-loading" : "results-settled")}
     >
-      <ScoreHero verdict={scored} fp={fpState} claude={claude} loading={loading} progress={progress} />
+      <ScoreHero
+        verdict={scored}
+        fp={fpState}
+        claude={claude}
+        loading={loading}
+        progress={progress}
+        reportId={reportId}
+        model={model}
+        createdAt={createdAt}
+        cert={cert}
+        siteAlias={siteAlias}
+        onOpenCertModal={onOpenCertModal}
+      />
+      {!loading && (showIdentityGroup || showAbilityGroup) && (
+        <div className="results-disclosure-bar">
+          <button
+            type="button"
+            className="btn-secondary results-disclosure-btn"
+            aria-expanded={allExpanded}
+            onClick={toggleAllDetails}
+          >
+            <Icon name="layers" width="14" height="14" />
+            <span>{allExpanded ? tr("折叠全部明细") : tr("展开全部明细")}</span>
+          </button>
+        </div>
+      )}
       {anticheat?.detected && (anticheat.signals?.length ?? 0) > 0 && (
         <section className="result-card anticheat-card" aria-labelledby="anticheat-title">
           <div className="rc-head">
@@ -697,12 +832,18 @@ export default function ResultCards({
             label="注入估计说明"
             text={
               effInj?.overridden && effInj.visible && effInj.minChars != null && effInj.minTotal != null
-                ? tr("Claude 探针最短请求（{chars} 字符）总输入已达 {total} token（首写 {threshold}），实测注入约 {inj} token。", {
-                    chars: effInj.minChars,
-                    total: effInj.minTotal,
-                    threshold: a?.threshold ?? "—",
-                    inj: effInj.inj,
-                  })
+                ? claude
+                  ? tr("Claude 探针最短请求（{chars} 字符）总输入已达 {total} token（首写 {threshold}），实测注入约 {inj} token。", {
+                      chars: effInj.minChars,
+                      total: effInj.minTotal,
+                      threshold: a?.threshold ?? "—",
+                      inj: effInj.inj,
+                    })
+                  : tr("GPT 探针最短请求（{chars} 字符）总输入已达 {total} token，实测可见注入约 {inj} token。", {
+                      chars: effInj.minChars,
+                      total: effInj.minTotal,
+                      inj: effInj.inj,
+                    })
                 : effInj?.overridden && !effInj.visible
                   ? tr("两次独立采样估计固定开销。")
                   : trNote(a?.note, tr)
@@ -751,13 +892,13 @@ export default function ResultCards({
               )}
             </div>
             <div className="mini-stats">
-              {!isClaudeScan && typeof (effInj?.slope ?? a.slope) === "number" && (
+              {!isThresholdScan && typeof (effInj?.slope ?? a.slope) === "number" && (
                 <span>
                   {tr("斜率")} <b>{(effInj?.slope ?? a.slope).toFixed(3)}</b>
                 </span>
               )}
               <span>
-                {isClaudeScan ? tr("扫描样本") : tr("复用采样")} <b>{tr("{n} 次", { n: (a.points ?? []).length })}</b>
+                {isThresholdScan ? tr("扫描样本") : tr("复用采样")} <b>{tr("{n} 次", { n: (a.points ?? []).length })}</b>
               </span>
               {(a.points ?? []).length > 2 && a.max_residual != null && (
                 <span>
@@ -767,11 +908,16 @@ export default function ResultCards({
             </div>
             {isVisibleInjection && effInj?.minChars != null && effInj.minTotal != null ? (
               <p className="knowledge-note">
-                {tr("最短探针 {chars} 字符 → 总输入 {total} token（首写 {threshold}）", {
-                  chars: effInj.minChars,
-                  total: effInj.minTotal,
-                  threshold: a.threshold ?? "—",
-                })}
+                {claude
+                  ? tr("最短探针 {chars} 字符 → 总输入 {total} token（首写 {threshold}）", {
+                      chars: effInj.minChars,
+                      total: effInj.minTotal,
+                      threshold: a.threshold ?? "—",
+                    })
+                  : tr("最短探针 {chars} 字符 → 总输入 {total} token", {
+                      chars: effInj.minChars,
+                      total: effInj.minTotal,
+                    })}
               </p>
             ) : a.mode === "cache_threshold" && a.nominal ? (
               <div className="inject-threshold">
@@ -786,37 +932,60 @@ export default function ResultCards({
                   />
                 </div>
                 <div className="inject-bar-labels">
-                  <span title={tr("第一次出现缓存写入的计费 token 数")}>{tr("首写")} <b>{a.threshold ?? "—"}</b></span>
+                  <span title={claude ? tr("第一次出现缓存写入的计费 token 数") : tr("第一次触发缓存写入或读取的计费 token 数")}>
+                    {claude ? tr("首写") : tr("首触")} <b>{a.threshold ?? "—"}</b>
+                  </span>
                   <span title={tr("该模型/缓存类型的理论最低缓存长度")}>{tr("名义门槛")} <b>{a.nominal}</b></span>
                   <span className={a.inj ? "bad" : "good"} title={tr("名义门槛 - 首写阈值；网关额外加的系统前缀")}>{tr("隐藏")} <b>{a.inj}</b></span>
                 </div>
               </div>
             ) : null}
             <details className="fold">
-              <summary>{isClaudeScan ? tr("扫描明细（调试）") : tr("采样明细与评分标准")}</summary>
+              <summary>{isThresholdScan ? tr("扫描明细（调试）") : tr("采样明细与评分标准")}</summary>
               <div className="table-wrap">
                 <table>
                   <thead>
                     <tr>
-                      <th title={tr("二分探测顺序，按文本长度排序")}>{isClaudeScan ? tr("扫描") : tr("轮次")}</th>
+                      <th title={tr("二分探测顺序，按文本长度排序")}>{isThresholdScan ? tr("扫描") : tr("轮次")}</th>
                       <th title={tr("这次探测的 system 文本字符数")}>{tr("文本长度")}</th>
                       <th title={tr("上游回传的未缓存输入 token")}>{tr("输入")}</th>
-                      <th title={tr("这次探测写入缓存的 token；第一次大于 0 就是首写阈值")}>{tr("写入")}</th>
+                      <th
+                        title={
+                          isThresholdScan && !claude
+                            ? tr("这次探测写入或命中的缓存 token；第一次大于 0 即触发阈值")
+                            : tr("这次探测写入缓存的 token；第一次大于 0 就是首写阈值")
+                        }
+                      >
+                        {isThresholdScan && !claude ? tr("缓存触发") : tr("写入")}
+                      </th>
                       <th title={tr("输入 + 缓存读取 + 缓存写入")}>{tr("合计")}</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {a.points.map((p, index) => (
-                      <tr key={p.round || p.n}>
-                        <td title={JSON.stringify(p)}>{p.round || index + 1}</td>
-                        <td title={JSON.stringify(p)}>{p.n}</td>
-                        <td title={JSON.stringify(p)}>{p.input}</td>
-                        <td title={JSON.stringify(p)}>
-                          {p.write ? <b className={p.n === injectionFirstWrite ? "good" : ""}>{p.write}</b> : "—"}
-                        </td>
-                        <td title={JSON.stringify(p)}>{p.total}</td>
-                      </tr>
-                    ))}
+                    {a.points.map((p, index) => {
+                      const cacheHit = (p.write ?? 0) > 0 ? p.write! : (p.read ?? 0) > 0 ? p.read! : 0;
+                      const hitTip =
+                        (p.write ?? 0) > 0
+                          ? JSON.stringify(p)
+                          : (p.read ?? 0) > 0
+                            ? `cached_tokens=${p.read}`
+                            : JSON.stringify(p);
+                      return (
+                        <tr key={p.round || `${index}-${p.n}`}>
+                          <td title={JSON.stringify(p)}>{p.round || index + 1}</td>
+                          <td title={JSON.stringify(p)}>{p.n}</td>
+                          <td title={JSON.stringify(p)}>{p.input}</td>
+                          <td title={hitTip}>
+                            {cacheHit > 0 ? (
+                              <b className={p.n === injectionFirstTrigger ? "good" : ""}>{cacheHit}</b>
+                            ) : (
+                              "—"
+                            )}
+                          </td>
+                          <td title={JSON.stringify(p)}>{p.total}</td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -1294,13 +1463,108 @@ export default function ResultCards({
           )}
         </section>
       )}
+      {showGPTOfficial && (
+        <section className="result-card">
+          <div className="rc-head">
+            <CardTitle
+              title="GPT 官方协议"
+              label="GPT 官方协议说明"
+              text={tr("通过 OpenAI /v1/responses 原生流式事件周期、非法参数边界（防 200 软着陆）、推理参数校验、service_tier 回显与加密推理块支持，鉴别是否为 OpenAI 官方原厂通道。")}
+            />
+            <span className="rc-score">
+              <ScoreShare verdict={scored} part="gpt_official" />
+            </span>
+          </div>
+          {!gpo ? (
+            <ResultSkeleton label={loading ? tr("GPT 官方协议核验中…") : tr("暂无结果")} />
+          ) : gpo.error && !(gpo.checks?.length) ? (
+            <ErrorFold text={gpo.error} />
+          ) : (
+            (() => {
+              const statusMeta =
+                gpo.status === "official"
+                  ? { label: "原厂官方 API", cls: "good" }
+                  : gpo.status === "unofficial"
+                    ? { label: "非官方渠道", cls: "bad" }
+                    : gpo.status === "suspicious"
+                      ? { label: "疑似非官方", cls: "warn" }
+                      : { label: "证据不足", cls: "muted" };
+              const summaryText = gpo.summary || gpo.reason || "";
+              return (
+                <>
+                  <div className="metric-line">
+                    <strong className={statusMeta.cls}>{tr(statusMeta.label)}</strong>
+                    {gpo.hard_total > 0 && (
+                      <>
+                        <span>{tr("核心校验")}</span>
+                        <b className={"score-chip" + (gpo.hard_passed === 0 || gpo.softland_detected ? " is-zero" : "")}>
+                          {gpo.hard_passed} / {gpo.hard_total}
+                        </b>
+                      </>
+                    )}
+                  </div>
+                  {gpo.service_tier && (
+                    <div className="mini-stats">
+                      <span>
+                        {tr("服务档位")} <b>{gpo.service_tier}</b>
+                      </span>
+                    </div>
+                  )}
+                  <div className="check-list">
+                    {(gpo.checks ?? []).map((c) => {
+                      const stateCls = c.skipped
+                        ? "skip"
+                        : c.pass
+                          ? "ok"
+                          : c.soft
+                            ? "skip"
+                            : "no";
+                      const stateLabel = c.skipped
+                        ? tr("跳过")
+                        : c.pass
+                          ? tr("通过")
+                          : c.soft
+                            ? tr("参考")
+                            : tr("未通过");
+                      return (
+                        <span key={c.name} className="check-item" title={c.detail ? translateError(c.detail, tr) : ""}>
+                          <i>{tr(c.title || c.name)}</i>
+                          <b className={stateCls}>{stateLabel}</b>
+                        </span>
+                      );
+                    })}
+                  </div>
+                  {summaryText ? <p className="muted">{translateError(summaryText, tr)}</p> : null}
+                  {(gpo.checks ?? []).some((c) => Boolean(c.detail)) && (
+                    <Details
+                      label={tr("查看 GPT 协议明细")}
+                      value={(gpo.checks ?? [])
+                        .filter((c) => Boolean(c.detail))
+                        .map((c) => {
+                          const tag = c.skipped ? tr("跳过") : c.pass ? tr("通过") : c.soft ? tr("参考") : tr("未通过");
+                          return `${tr(c.title || c.name)} [${tag}]: ${translateError(c.detail || "", tr)}`;
+                        })
+                        .join("\n")}
+                    />
+                  )}
+                  {gpo.error ? <ErrorFold text={gpo.error} compact /> : null}
+                </>
+              );
+            })()
+          )}
+        </section>
+      )}
       {showTokenInflation && (
         <section className="result-card inflation-card">
           <div className="rc-head">
             <CardTitle
               title="Token 膨胀检测"
               label="Token 膨胀估算说明"
-              text="按 DeepSeek 官方换算（英文字符 ≈ 0.3 token、中文字符 ≈ 0.6 token）估算连续 3 轮多轮对话（10–100 / 100–1000 / 1000–10000 区间）的输入输出 token，与上游实际返回的 usage 对比。不同分词器存在约 ±15% 正常误差，本板块暂不计分。"
+              text={
+                inflation?.method === "multiturn_conservation_v2"
+                  ? "通过连续多轮守恒检验 Token 计量：T1 极简锚点（Hi）分离固定系统开销；T2→T3 纯回声（OK）由上游自身分词器直测输出守恒；T4 族别标定语料检测输入倍率膨胀（含切号复核）。未拆分隐藏思考自动免误报，暂不计分。"
+                  : "按 DeepSeek 官方换算（英文字符 ≈ 0.3 token、中文字符 ≈ 0.6 token）估算连续 3 轮多轮对话（10–100 / 100–1000 / 1000–10000 区间）的输入输出 token，与上游实际返回的 usage 对比。不同分词器存在约 ±15% 正常误差，本板块暂不计分。"
+              }
             />
             <span className="rc-score">
               <span className="basis-chip">{tr("暂不计分")}</span>
@@ -1310,6 +1574,211 @@ export default function ResultCards({
             <ResultSkeleton label={loading ? tr("Token 膨胀检测中…") : tr("暂无结果")} />
           ) : inflation.error && !(inflation.rounds?.length) ? (
             <ErrorFold text={inflation.error} />
+          ) : inflation.method === "multiturn_conservation_v2" ? (
+            (() => {
+              const st = trInflationStatus(inflation.status, tr);
+              const rounds = inflation.rounds ?? [];
+              const payloadPct = inflation.payload_input_inflation_pct ?? inflation.delta_input_inflation_pct ?? inflation.input_inflation_pct;
+              const echoPct = inflation.echo_output_inflation_pct ?? inflation.output_inflation_pct;
+              const echoThink = inflation.echo_thinking_tokens ?? 0;
+              const echoUnattr = inflation.echo_status === "unattributed_reasoning";
+              const echoHop = inflation.echo_status === "pool_hop";
+              const payloadHop = inflation.payload_status === "pool_hop";
+              return (
+                <>
+                  <div className="metric-line">
+                    <strong className={st.cls}>{st.text}</strong>
+                    <span>{tr("多轮守恒校验（{n} 轮）", { n: rounds.length })}</span>
+                  </div>
+                  {rounds.length > 0 && (
+                    <div className="inflation-kpis">
+                      <div>
+                        <span>{tr("输入倍率（标定增量）")}</span>
+                        {payloadHop ? (
+                          <>
+                            <strong className="muted">{tr("号池切号")}</strong>
+                            <small className="inflation-kpi-sub">{tr("多轮路由至不同账号，已免误报")}</small>
+                          </>
+                        ) : (
+                          <>
+                            <strong className={inflationTone(payloadPct)}>{fmtSignedPct(payloadPct)}</strong>
+                            <small className="inflation-kpi-sub">
+                              {inflation.payload_reported_delta != null && inflation.payload_expected_input != null
+                                ? tr("实增 {rep} / 标定 {est}", {
+                                    rep: fmtInt(inflation.payload_reported_delta),
+                                    est: fmtInt(inflation.payload_expected_input),
+                                  })
+                                : tr("实报 {rep} / 估算 {est}", {
+                                    rep: fmtInt(inflation.total_reported_input),
+                                    est: fmtInt(inflation.total_estimated_input),
+                                  })}
+                            </small>
+                          </>
+                        )}
+                      </div>
+                      <div>
+                        <span>{tr("输出守恒（回声实测）")}</span>
+                        {echoUnattr ? (
+                          <>
+                            <strong className="muted">{tr("含未拆分思考")}</strong>
+                            <small className="inflation-kpi-sub">
+                              {tr("上游报 {raw} / 回声正文约 {vis}", {
+                                raw: fmtInt(inflation.echo_reported_output ?? inflation.total_reported_output),
+                                vis: fmtInt(inflation.echo_visible_tokens ?? inflation.total_estimated_output),
+                              })}
+                            </small>
+                          </>
+                        ) : echoHop ? (
+                          <>
+                            <strong className="muted">{tr("号池切号")}</strong>
+                            <small className="inflation-kpi-sub">{tr("跨号切换，无法比对")}</small>
+                          </>
+                        ) : (
+                          <>
+                            <strong className={echoInflationTone(echoPct)}>{fmtSignedPct(echoPct)}</strong>
+                            <small className="inflation-kpi-sub">
+                              {echoThink > 0
+                                ? tr("有效 {eff} / 回声 {vis}（已扣思考 {think}）", {
+                                    eff: fmtInt(inflation.echo_effective_output ?? inflation.total_reported_output),
+                                    vis: fmtInt(inflation.echo_visible_tokens ?? inflation.total_estimated_output),
+                                    think: fmtInt(echoThink),
+                                  })
+                                : tr("有效 {eff} / 回声 {vis}", {
+                                    eff: fmtInt(inflation.echo_effective_output ?? inflation.total_reported_output),
+                                    vis: fmtInt(inflation.echo_visible_tokens ?? inflation.total_estimated_output),
+                                  })}
+                            </small>
+                          </>
+                        )}
+                      </div>
+                      <div>
+                        <span>{tr("固定开销（Hi 锚点）")}</span>
+                        <strong className="muted">
+                          {inflation.fixed_overhead != null ? tr("{n} token", { n: fmtInt(inflation.fixed_overhead) }) : "—"}
+                        </strong>
+                        <small className="inflation-kpi-sub">{tr("系统提示与框架，不计入倍率")}</small>
+                      </div>
+                    </div>
+                  )}
+                  {inflation.reason ? <p className="muted">{trInflationReason(inflation, tr)}</p> : null}
+                  {inflation.error ? <ErrorFold text={inflation.error} compact /> : null}
+                  {rounds.length > 0 && (
+                    <>
+                      <p className="inflation-scroll-hint">{tr("左右滑动查看完整表格")}</p>
+                      <div className="table-wrap inflation-table-wrap">
+                        <table className="cache-table inflation-table">
+                          <thead>
+                            <tr>
+                              <th title={tr("连续多轮守恒探针的轮次与角色")}>{tr("轮次 / 角色")}</th>
+                              <th title={tr("上游返回的累计输入 token（含缓存读写）")}>{tr("累计输入")}</th>
+                              <th title={tr("相对上一轮的输入增量 ΔI")}>{tr("输入增量 ΔI")}</th>
+                              <th title={tr("上游返回的输出 token")}>{tr("上游输出")}</th>
+                              <th title={tr("上游拆分的思考 / 推理 token")}>{tr("思考 Token")}</th>
+                              <th title={tr("本轮守恒或标定倍率偏差")}>{tr("守恒偏差")}</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {rounds.map((row) => {
+                              const role = row.role || row.range;
+                              let badgeText = "—";
+                              let badgeTone: "good" | "warn" | "bad" | "muted" = "muted";
+                              if (row.pool_hop) {
+                                badgeText = tr("切号");
+                                badgeTone = "muted";
+                              } else if (role === "anchor") {
+                                badgeText = tr("固定开销");
+                                badgeTone = "muted";
+                              } else if (role === "generate") {
+                                if (row.reasoning_unattributed) {
+                                  badgeText = tr("含未拆分思考");
+                                  badgeTone = "muted";
+                                } else {
+                                  badgeText = fmtSignedPct(row.output_inflation_pct);
+                                  badgeTone = echoInflationTone(row.output_inflation_pct);
+                                }
+                              } else if (role === "echo") {
+                                if (echoUnattr || row.reasoning_unattributed) {
+                                  badgeText = tr("含未拆分思考");
+                                  badgeTone = "muted";
+                                } else {
+                                  badgeText = fmtSignedPct(echoPct);
+                                  badgeTone = echoInflationTone(echoPct);
+                                }
+                              } else if (role === "payload" || role === "confirm") {
+                                badgeText = fmtSignedPct(row.delta_input_inflation_pct);
+                                badgeTone = inflationTone(row.delta_input_inflation_pct);
+                              }
+                              return (
+                                <tr key={row.index}>
+                                  <td>
+                                    <span className="inflation-range-tag">
+                                      <i>#{row.index}</i>
+                                      {trInflationRole(row, tr)}
+                                    </span>
+                                  </td>
+                                  {row.error ? (
+                                    <td colSpan={5} className="inflation-row-err">
+                                      <span className="bad">{tr("请求失败")}</span>
+                                      <span>{translateError(row.error, tr)}</span>
+                                    </td>
+                                  ) : (
+                                    <>
+                                      <td
+                                        title={
+                                          row.cache_read || row.cache_write
+                                            ? `cache_read=${row.cache_read ?? 0}, cache_write=${row.cache_write ?? 0}`
+                                            : undefined
+                                        }
+                                      >
+                                        {row.input_reported ? fmtInt(row.reported_input) : "—"}
+                                      </td>
+                                      <td>
+                                        {row.index > 1 && row.delta_reported_input != null
+                                          ? (row.delta_reported_input >= 0 ? "+" : "") + fmtInt(row.delta_reported_input)
+                                          : "—"}
+                                      </td>
+                                      <td>{row.output_reported ? fmtInt(row.reported_output) : "—"}</td>
+                                      <td>
+                                        {row.thinking_tokens && row.thinking_tokens > 0
+                                          ? fmtInt(row.thinking_tokens)
+                                          : row.reasoning_unattributed
+                                            ? tr("未拆分")
+                                            : row.thinking_tokens_reported
+                                              ? "0"
+                                              : "—"}
+                                      </td>
+                                      <td>
+                                        <span className={"inflation-pct is-pill is-" + badgeTone}>{badgeText}</span>
+                                      </td>
+                                    </>
+                                  )}
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                      {echoUnattr && (
+                        <p className="muted">
+                          {tr("该接口未拆分隐藏思考 token，回声差额已自动归因于思考消耗以免误报。")}
+                        </p>
+                      )}
+                      {inflation.pool_hop_detected && (
+                        <p className="muted">
+                          {tr("检测到跨轮路由切号（上游号池前缀不一致），已通过相邻轮增量与复核机制隔离以免误报。")}
+                        </p>
+                      )}
+                    </>
+                  )}
+                  <p className="muted inflation-formula">
+                    {tr("校验口径：T1 分离固定开销，T2→T3 回声直测输出守恒，T4 按 {family} 标定语料检测输入倍率（暂不计分）。", {
+                      family: inflation.tokenizer_family || "BPE",
+                    })}
+                  </p>
+                  <Details label={tr("查看轮次原始计量")} value={inflation} />
+                </>
+              );
+            })()
           ) : (
             (() => {
               const st = trInflationStatus(inflation.status, tr);
@@ -1330,8 +1799,8 @@ export default function ResultCards({
                         </strong>
                         <small className="inflation-kpi-sub">
                           {tr("实报 {rep} / 估算 {est}", {
-                            rep: inflation.total_reported_input.toLocaleString(),
-                            est: inflation.total_estimated_input.toLocaleString(),
+                            rep: fmtInt(inflation.total_reported_input),
+                            est: fmtInt(inflation.total_estimated_input),
                           })}
                         </small>
                       </div>
@@ -1342,8 +1811,8 @@ export default function ResultCards({
                         </strong>
                         <small className="inflation-kpi-sub">
                           {tr("实报 {rep} / 估算 {est}", {
-                            rep: inflation.total_reported_output.toLocaleString(),
-                            est: inflation.total_estimated_output.toLocaleString(),
+                            rep: fmtInt(inflation.total_reported_output),
+                            est: fmtInt(inflation.total_estimated_output),
                           })}
                         </small>
                       </div>
@@ -1385,7 +1854,7 @@ export default function ResultCards({
                                     {row.range}
                                   </span>
                                 </td>
-                                <td>{row.estimated_input.toLocaleString()}</td>
+                                <td>{fmtInt(row.estimated_input)}</td>
                                 {row.error ? (
                                   <td colSpan={5} className="inflation-row-err">
                                     <span className="bad">{tr("请求失败")}</span>
@@ -1400,7 +1869,7 @@ export default function ResultCards({
                                           : undefined
                                       }
                                     >
-                                      {row.input_reported ? row.reported_input.toLocaleString() : "—"}
+                                      {row.input_reported ? fmtInt(row.reported_input) : "—"}
                                     </td>
                                     <td>
                                       <span
@@ -1416,7 +1885,7 @@ export default function ResultCards({
                                         {fmtSignedPct(row.input_inflation_pct)}
                                       </span>
                                     </td>
-                                    <td>{row.estimated_output.toLocaleString()}</td>
+                                    <td>{fmtInt(row.estimated_output)}</td>
                                     <td
                                       title={
                                         row.hidden_reasoning && row.thinking_tokens
@@ -1424,7 +1893,7 @@ export default function ResultCards({
                                           : undefined
                                       }
                                     >
-                                      {row.output_reported ? row.reported_output.toLocaleString() : "—"}
+                                      {row.output_reported ? fmtInt(row.reported_output) : "—"}
                                     </td>
                                     <td>
                                       <span
@@ -1477,7 +1946,12 @@ export default function ResultCards({
         <div className="rc-head">
           <CardTitle title="推理表现" label="评分说明" text={trNote(q?.note, tr)} />
           <span className="rc-score">
-            <ScoreShare verdict={scored} part="iq" />
+            {scored.total?.mode === "channel" &&
+            !scored.total.parts?.some((item) => item.key === "iq" && item.applicable) ? (
+              <span className="basis-chip">{tr("能力实测")}</span>
+            ) : (
+              <ScoreShare verdict={scored} part="iq" />
+            )}
           </span>
         </div>
         {!q || (loading && q.per_question.length === 0) ? (
@@ -1568,15 +2042,19 @@ export default function ResultCards({
                             [tr("耗时")]: x.ms,
                           }}
                         />
-                        {x.tags?.length > 0 && (
-                          <div className="question-tags">
-                            {x.tags.map((tag) => (
-                              <span className="question-tag is-pill" key={tag}>
-                                {trTag(tag, tr)}
-                              </span>
-                            ))}
-                          </div>
-                        )}
+                        {(() => {
+                          const visibleTags = (x.tags ?? []).filter((tag) => !isInternalTag(tag));
+                          if (visibleTags.length === 0) return null;
+                          return (
+                            <div className="question-tags">
+                              {visibleTags.map((tag) => (
+                                <span className="question-tag is-pill" key={tag}>
+                                  {trTag(tag, tr)}
+                                </span>
+                              ))}
+                            </div>
+                          );
+                        })()}
                       </details>
                     );
                   })}
@@ -1607,7 +2085,15 @@ export default function ResultCards({
         )}
       </section>
       )}
-      {showVision && (
+      {showVision && (() => {
+        const isVisionV2 = Boolean(
+          vision &&
+            (vision.chart_version === "v2-20bar-sum" ||
+              vision.question?.tags?.includes("版式:v2-20bar-sum")),
+        );
+        const isChannelMode = scored.total?.mode === "channel";
+        const visionTags = (vision?.question?.tags ?? []).filter((tag) => !isInternalTag(tag));
+        return (
         <section className="result-card vision-card">
           <div className="rc-head">
             <CardTitle
@@ -1627,7 +2113,7 @@ export default function ResultCards({
                 <strong className={vision.recognized ? "good" : "bad"}>
                   {vision.recognized ? tr("识图成功") : tr("识图失败")}
                 </strong>
-                <span>{tr("识图")}</span>
+                <span>{isVisionV2 || isChannelMode ? tr("识图连通") : tr("识图")}</span>
                 <b className={"score-chip" + (vision.recognized_score === 0 ? " is-zero" : "")}>
                   {vision.recognized_score} / {vision.recognized_max}
                 </b>
@@ -1644,7 +2130,7 @@ export default function ResultCards({
                       ? tr("部分正确")
                       : tr("答错")}
                 </strong>
-                <span>{tr("答对")}</span>
+                <span>{isVisionV2 || isChannelMode ? tr("识图精读") : tr("答对")}</span>
                 <b className={"score-chip" + (vision.answer_score === 0 ? " is-zero" : "")}>
                   {vision.answer_score} / {vision.answer_max}
                 </b>
@@ -1653,7 +2139,7 @@ export default function ResultCards({
               {vision.question && (
                 <details className="question" open>
                   <summary>
-                    <span>{tr("K线读数")}</span>
+                    <span>{isVisionV2 ? tr("20 根 K 线收盘价之和") : tr("K线读数")}</span>
                     <b
                       className={
                         vision.correct
@@ -1673,12 +2159,22 @@ export default function ResultCards({
                   <pre>{vision.question.expected}</pre>
                   <h4>{tr("模型回答")}</h4>
                   <pre>{vision.question.answer || tr("正文为空，使用已返回思考文本判分")}</pre>
+                  {visionTags.length > 0 && (
+                    <div className="question-tags">
+                      {visionTags.map((tag) => (
+                        <span className="question-tag is-pill" key={tag}>
+                          {trTag(tag, tr)}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </details>
               )}
             </>
           )}
         </section>
-      )}
+        );
+      })()}
       {(
         [
           ...(showTools ? [[tr("工具调用检测"), v.tools, "tools"] as const] : []),

@@ -9,10 +9,10 @@ import (
 	"github.com/kiss-kedaya/chanshui/internal/deepseekcheck"
 	"github.com/kiss-kedaya/chanshui/internal/fingerprint"
 	"github.com/kiss-kedaya/chanshui/internal/gateway"
+	"github.com/kiss-kedaya/chanshui/internal/gptcheck"
 	"github.com/kiss-kedaya/chanshui/internal/kimicheck"
 
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"github.com/kiss-kedaya/chanshui/internal/inject"
@@ -23,6 +23,8 @@ import (
 	"github.com/kiss-kedaya/chanshui/internal/tokeninflation"
 	"math"
 	"math/rand"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -304,7 +306,13 @@ func (s *Server) numeric(ctx context.Context, g gateway.Client, q Request) (any,
 		}
 		if len(outs) >= minSamples {
 			snapshot := fingerprint.Attribute(outs, bank)
-			if snapshot.TopProb >= confidenceTarget {
+			matched := integrity.FingerprintState(q.Model, snapshot.Family, snapshot.TopModel) == integrity.FingerprintMatch
+			if matched && snapshot.TopProb >= confidenceTarget {
+				break
+			}
+			// Keep sampling up to maxSamples when the top candidate does not
+			// match the claimed model until certainty reaches >= 0.999.
+			if !matched && snapshot.TopProb >= 0.999 {
 				break
 			}
 		}
@@ -406,14 +414,29 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 		g.Usage = &gateway.UsageTracker{}
 		t.mu.Lock()
 		t.usageTracker = g.Usage
+		switch t.Verdict.ClientMimic {
+		case "claude_code":
+			g.ClaudeCodeMimic = true
+		case "codex_cli":
+			g.CodexCLIMimic = true
+		}
 		t.mu.Unlock()
 	}
 	if clientErr == nil && (selected == nil || (t.Source != "api" && runs == 0 && len(t.Verdict.Sections) > 0)) {
 		// Full fresh runs and scoped web runs (e.g. iq_vision_only) run one tiny
-		// preflight check; retries and public API section calls skip it.
-		if msg := s.preflight(ctx, g, q); msg != "" {
-			s.abortTask(t, msg)
+		// preflight check; retries restore Verdict.ClientMimic and public API section calls skip it.
+		mimicMode, mimicNote, abortMsg := s.preflight(ctx, &g, q)
+		if abortMsg != "" {
+			s.abortTask(t, redact(abortMsg, q.Key))
 			return
+		}
+		if mimicMode != "" {
+			t.mu.Lock()
+			t.Verdict.ClientMimic = mimicMode
+			t.Verdict.ClientMimicNote = mimicNote
+			t.Warning = mimicNote
+			t.mu.Unlock()
+			s.persist(t)
 		}
 	}
 	var wg sync.WaitGroup
@@ -476,6 +499,8 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 				t.Verdict.DeepSeekOfficial = result
 			case "kimi_kvv":
 				t.Verdict.KimiKVV = result
+			case "gpt_official":
+				t.Verdict.GPTOfficial = result
 			case "vision":
 				t.Verdict.Vision = result
 			}
@@ -506,14 +531,17 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 		jobWithSignal(id, f, nil)
 	}
 	fingerprintStarted := make(chan struct{})
-	jobWithSignal("fingerprint", func() (any, error) { return s.numeric(ctx, g, q) }, fingerprintStarted)
-	// Give the fingerprint probes the first upstream slots. The other
-	// sections are still concurrent, but they start after fingerprint has
-	// entered its first request batch.
+	jobWithSignal("fingerprint", func() (any, error) { return s.numeric(ctx, cloneClientIdentity(g), q) }, fingerprintStarted)
+	// Give the fingerprint probes the first upstream slots with a jittered
+	// delay (30–120ms) so fan-out shapes do not form a static timing signature.
 	<-fingerprintStarted
-	time.Sleep(25 * time.Millisecond)
+	jitter := time.Duration(30+rand.Intn(91)) * time.Millisecond
+	select {
+	case <-time.After(jitter):
+	case <-ctx.Done():
+	}
 	job("injection", func() (any, error) {
-		v, e := inject.Measure(ctx, g, q.Model, q.Timeout)
+		v, e := inject.Measure(ctx, cloneClientIdentity(g), q.Model, q.Timeout)
 		if e != nil {
 			return map[string]any{"error": e.Error(), "points": v.Points}, e
 		}
@@ -521,7 +549,7 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 	})
 	if (q.Cache || (selected != nil && selected["cache"])) && !q.Conversation {
 		job("cache", func() (any, error) {
-			v, e := cachecheck.Measure(ctx, g, q.Model, q.Timeout)
+			v, e := cachecheck.Measure(ctx, cloneClientIdentity(g), q.Model, q.Timeout)
 			if e != nil {
 				return v, e
 			}
@@ -541,7 +569,7 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 	} else {
 		job("tools", func() (any, error) {
 			defer close(toolsDone)
-			res, err := capability.Tools(ctx, g, q.Model, q.Timeout)
+			res, err := capability.Tools(ctx, cloneClientIdentity(g), q.Model, q.Timeout)
 			if id := extractCapabilityToolID(res); id != "" {
 				dsMu.Lock()
 				dsToolCallID = id
@@ -555,8 +583,9 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 	} else {
 		job("web", func() (any, error) {
 			defer close(webDone)
+			wgClient := cloneClientIdentity(g)
 			if integrity.ModelFamily(q.Model) == "deepseek" {
-				res, err := capability.DeepSeekSearch(ctx, g, q.Timeout)
+				res, err := capability.DeepSeekSearch(ctx, wgClient, q.Timeout)
 				if res.Status == "pass" || res.Status == "fail" || res.Status == "unsupported" {
 					p := res.Pass != nil && *res.Pass
 					dsMu.Lock()
@@ -566,7 +595,7 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 				}
 				return res, err
 			}
-			return capability.Web(ctx, g, q.Model, q.Timeout)
+			return capability.Web(ctx, wgClient, q.Model, q.Timeout)
 		})
 	}
 	if gateway.IsDeepSeek(q.Model) {
@@ -588,23 +617,28 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 				SearchDetail: dsSearchDetail,
 			}
 			dsMu.Unlock()
-			return deepseekcheck.Run(ctx, deepseekAdapter{g}, q.Model, opts, q.Timeout), nil
+			return deepseekcheck.Run(ctx, deepseekAdapter{cloneClientIdentity(g)}, q.Model, opts, q.Timeout), nil
 		})
 	}
 	if gateway.IsKimi(q.Model) {
 		job("kimi_kvv", func() (any, error) {
-			return kimicheck.Run(ctx, kimiAdapter{g}, q.Model, q.Timeout), nil
+			return kimicheck.Run(ctx, kimiAdapter{cloneClientIdentity(g)}, q.Model, q.Timeout), nil
+		})
+	}
+	if gateway.IsGPTCacheModel(q.Model) {
+		job("gpt_official", func() (any, error) {
+			return gptcheck.Run(ctx, cloneClientIdentity(g), q.Model, q.Timeout), nil
 		})
 	}
 	job("knowledge", func() (any, error) {
-		v, e := knowledge.Check(ctx, g, q.Model, q.Timeout)
+		v, e := knowledge.Check(ctx, cloneClientIdentity(g), q.Model, q.Timeout)
 		if e != nil {
 			return v, e
 		}
 		return v, nil
 	})
 	job("token_inflation", func() (any, error) {
-		v, e := tokeninflation.Run(ctx, g, q.Model, q.Timeout)
+		v, e := tokeninflation.Run(ctx, cloneClientIdentity(g), q.Model, q.Timeout)
 		if e != nil {
 			return v, e
 		}
@@ -626,7 +660,7 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 			}
 		}
 	}
-	if q.Conversation && t.Source != "api" && clientErr == nil && len(t.Verdict.Sections) == 0 {
+	if q.Conversation && clientErr == nil && !q.IQVisionOnly && (selected == nil || selected["iq"]) {
 		// One thread, one upstream account: every turn waits for the previous
 		// answer, which is why this mode is opt-in.
 		for _, question := range t.questions {
@@ -702,7 +736,7 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 	}
 	if item, ok := visionQuestion(t.questions); ok {
 		job("vision", func() (any, error) {
-			v, e := s.askQuestion(ctx, g, q, item)
+			v, e := s.askQuestion(ctx, cloneClientIdentity(g), q, item)
 			if v.Skipped {
 				e = nil
 			}
@@ -710,7 +744,7 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 		})
 	}
 	wg.Wait()
-	if q.ClaudeDeep && gateway.IsClaude(q.Model) && len(t.Verdict.Sections) == 0 {
+	if q.ClaudeDeep && gateway.IsClaude(q.Model) && !q.IQVisionOnly && (len(t.Verdict.Sections) == 0 || (selected != nil && selected["claude_deep"])) {
 		sig, thinkingText, prior := "", "", ""
 		var sigCapturedAt time.Time
 		t.mu.Lock()
@@ -743,6 +777,7 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 			SignatureCapturedAt: sigCapturedAt,
 			ThinkingText:        thinkingText,
 			PriorUser:           prior,
+			ClaudeCodeMimic:     g.ClaudeCodeMimic,
 		}, q.Timeout)
 		t.mu.Lock()
 		t.Verdict.ClaudeDeep = sanitize(v, q.Key)
@@ -760,7 +795,7 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 		}
 		t.mu.Unlock()
 	}
-	if q.ForceCache && gateway.IsClaude(q.Model) && len(t.Verdict.Sections) == 0 {
+	if q.ForceCache && gateway.IsClaude(q.Model) && !q.IQVisionOnly && (len(t.Verdict.Sections) == 0 || (selected != nil && selected["cache_force"])) {
 		for i := range t.Probes {
 			if t.Probes[i].ID == "cache_force" {
 				t.mu.Lock()
@@ -769,7 +804,7 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 			}
 		}
 		cacheStart := time.Now()
-		cv := cacheforce.Run(ctx, cacheForceAdapter{g}, q.Model, q.Timeout)
+		cv := cacheforce.Run(ctx, cacheForceAdapter{cloneClientIdentity(g)}, q.Model, q.Timeout)
 		t.mu.Lock()
 		t.Verdict.ForceCache = sanitize(cv, q.Key)
 		for i := range t.Probes {
@@ -794,6 +829,11 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 	}
 	t.Verdict.Integrity = buildIntegrity(t.Verdict, lines, q.Model, sections)
 	t.Verdict.Total = buildTotalFor(t.Verdict, q.Model, sections)
+	if capSummary := buildCapability(t.Verdict, q.Model, sections); capSummary != nil {
+		t.Verdict.Capability = capSummary
+	} else {
+		t.Verdict.Capability = nil
+	}
 	t.Status = "done"
 	if ctx.Err() != nil {
 		t.Status = "cancelled"
@@ -983,9 +1023,21 @@ func (s *Server) shortCircuitBlocked(t *Task, q Request, selected map[string]boo
 			"hard_passed": 0, "hard_total": 0, "reason": note, "checks": []any{},
 		}
 	}
+	if gateway.IsGPTCacheModel(q.Model) && want("gpt_official") {
+		t.Verdict.GPTOfficial = map[string]any{
+			"model": q.Model, "status": "unofficial",
+			"hard_passed": 0, "hard_total": 0,
+			"summary": note, "checks": []any{},
+		}
+	}
 	t.Verdict.AntiCheat = ac
 	t.Verdict.Integrity = buildIntegrity(t.Verdict, nil, q.Model, sections)
 	t.Verdict.Total = buildTotalFor(t.Verdict, q.Model, sections)
+	if capSummary := buildCapability(t.Verdict, q.Model, sections); capSummary != nil {
+		t.Verdict.Capability = capSummary
+	} else {
+		t.Verdict.Capability = nil
+	}
 	t.Status = "done"
 	t.finished = time.Now()
 	if t.Verdict.Timing != nil {
@@ -997,28 +1049,90 @@ func (s *Server) shortCircuitBlocked(t *Task, q Request, selected map[string]boo
 	s.persist(t)
 }
 
-// preflight sends one tiny request so a wrong key or an unknown model fails in
-// seconds instead of spending every probe on the same error. Transport errors
-// and 5xx still go through the normal probes.
-func (s *Server) preflight(ctx context.Context, g gateway.Client, q Request) string {
+// preflight sends one tiny request so a wrong key, unknown model, or official
+// client gate fails or adapts in seconds instead of spending every probe on
+// the same error. Keep MaxTokens at 8 (never 1) so ClaudeCodeValidator's
+// max_tokens=1 health-check bypass does not hide a client gate.
+func (s *Server) preflight(ctx context.Context, g *gateway.Client, q Request) (mimicMode, mimicNote, abortMsg string) {
 	timeout := q.Timeout
 	if timeout <= 0 || timeout > 20 {
 		timeout = 20
 	}
-	m, err := g.CallMessages(ctx, gateway.CallRequest{Model: q.Model, Prompt: "hi", MaxTokens: 8, TimeoutSeconds: timeout, SuppressDefaultEffort: true})
+	probeReq := gateway.CallRequest{Model: q.Model, Prompt: "hi", MaxTokens: 8, TimeoutSeconds: timeout, SuppressDefaultEffort: true}
+	m, err := g.CallMessages(ctx, probeReq)
 	if err != nil {
 		if ctx.Err() == nil && isHardDeadHostError(err.Error()) {
-			return "整单失败：" + gateway.FriendlyError(0, err.Error(), 1)
+			return "", "", "整单失败：" + gateway.FriendlyError(0, err.Error(), 1)
 		}
-		return ""
+		return "", "", ""
+	}
+	if gate := gateway.ClassifyPreflightClientGate(m); gate != gateway.ClientGateNone {
+		switch {
+		case gate == gateway.ClientGateClaudeCode && g.ProtocolFor(q.Model) == "messages":
+			mimic := *g
+			mimic.ClaudeCodeMimic = true
+			m2, err2 := mimic.CallMessages(ctx, probeReq)
+			if err2 == nil && m2.Status == 200 && m2.Err == "" && gateway.ClassifyPreflightClientGate(m2) == gateway.ClientGateNone {
+				*g = mimic
+				return "claude_code", "上游仅允许官方 Claude Code 客户端，已自动启用兼容模拟完成检测；hi 用量、行为注入与上下文注入已自动补偿或跳过。", ""
+			}
+			return "", "", "整单失败：上游限制仅允许官方 Claude Code 客户端，自动兼容模拟仍被拒绝（" + preflightGateDetail(m2, err2, m) + "）"
+		case gate == gateway.ClientGateCodex && g.ProtocolFor(q.Model) != "messages":
+			mimic := *g
+			mimic.CodexCLIMimic = true
+			m2, err2 := mimic.CallMessages(ctx, probeReq)
+			if err2 == nil && m2.Status == 200 && m2.Err == "" && gateway.ClassifyPreflightClientGate(m2) == gateway.ClientGateNone {
+				*g = mimic
+				return "codex_cli", "上游仅允许官方 Codex 客户端，已自动启用兼容请求头模拟完成检测。", ""
+			}
+			return "", "", "整单失败：上游限制仅允许官方 Codex 客户端，自动兼容模拟仍被拒绝（" + preflightGateDetail(m2, err2, m) + "）"
+		case gate == gateway.ClientGateClaudeCode:
+			return "", "", "整单失败：上游限制仅允许官方 Claude Code 客户端（" + preflightGateDetail(m, nil, m) + "）"
+		default:
+			return "", "", "整单失败：上游限制仅允许官方 Codex 客户端（" + preflightGateDetail(m, nil, m) + "）"
+		}
 	}
 	switch {
 	case m.Status == 401 || m.Status == 403:
-		return "整单失败：" + gateway.FriendlyError(m.Status, m.Err, m.Attempts)
+		return "", "", "整单失败：" + gateway.FriendlyError(m.Status, m.Err, m.Attempts)
 	case m.Status == 404 && strings.Contains(strings.ToLower(m.Err), "model"):
-		return "整单失败：" + gateway.FriendlyError(m.Status, m.Err, m.Attempts)
+		return "", "", "整单失败：" + gateway.FriendlyError(m.Status, m.Err, m.Attempts)
 	}
-	return ""
+	return "", "", ""
+}
+
+func preflightGateDetail(m gateway.Metrics, err error, fallback gateway.Metrics) string {
+	pick := func(v gateway.Metrics) string {
+		if v.Status == 200 && strings.TrimSpace(v.Answer) != "" {
+			return fmt.Sprintf("HTTP 200 %s", strings.TrimSpace(v.Answer))
+		}
+		if strings.TrimSpace(v.Err) != "" {
+			return strings.TrimSpace(v.Err)
+		}
+		if v.Status > 0 {
+			return fmt.Sprintf("HTTP %d", v.Status)
+		}
+		return ""
+	}
+	raw := ""
+	if err != nil {
+		raw = gateway.Redact(err.Error())
+	}
+	if raw == "" {
+		raw = pick(m)
+	}
+	if raw == "" {
+		raw = pick(fallback)
+	}
+	raw = strings.Join(strings.Fields(strings.TrimSpace(raw)), " ")
+	runes := []rune(raw)
+	if len(runes) > 180 {
+		raw = string(runes[:180]) + "…"
+	}
+	if raw == "" {
+		return "未返回详细说明"
+	}
+	return raw
 }
 
 func isHardDeadHostError(errText string) bool {
@@ -1583,8 +1697,18 @@ func (s *Server) finishQuestion(ctx context.Context, g gateway.Client, q Request
 	}
 	m.SSEFrames = nil
 	v := QuestionResult{ID: item.ID, Title: item.Title, Max: item.MaxScore, Prompt: item.Prompt, Expected: item.Answer, Answer: m.Answer, ThinkingText: m.ThinkingText, Signature: m.Signature, Ms: m.Ms, Tags: []string{}, Metrics: m}
-	if len(item.ImagePNG) > 0 {
-		v.Image = "data:image/png;base64," + base64.StdEncoding.EncodeToString(item.ImagePNG)
+	// Persist chart metadata tags (版式 / 种子) instead of Base64 PNG blobs so
+	// /api/reports/{id}/vision.png can deterministically rebuild the exact image.
+	var visionMetaTags []string
+	if item.ID == "vision" {
+		for _, tg := range item.Tags {
+			if strings.HasPrefix(tg, "版式:") || strings.HasPrefix(tg, "种子:") {
+				visionMetaTags = append(visionMetaTags, tg)
+			}
+		}
+		if len(visionMetaTags) > 0 {
+			v.Tags = append(v.Tags, visionMetaTags...)
+		}
 	}
 	// Text evidence already lives on the question, not twice in metrics.
 	v.Metrics.Answer, v.Metrics.ThinkingText, v.Metrics.Signature = "", "", ""
@@ -1596,44 +1720,23 @@ func (s *Server) finishQuestion(ctx context.Context, g gateway.Client, q Request
 		}
 	} else {
 		earned, half, tags := iq.Judge(item, text)
-		// The chart answer is an exact integer; a self-grade would only make
-		// the correctness half of the vision score softer.
-		if item.ID != "vision" && earned == 0 {
-			grade, ge := g.CallMessages(ctx, gateway.CallRequest{
-				Model: q.Model,
-				History: []gateway.ConversationMessage{
-					{Role: "user", Content: item.Prompt},
-					{Role: "assistant", Content: text},
-				},
-				Prompt:         fmt.Sprintf("评分开始。标准答案是：%s。本题满分 %d。对照你上一轮的回答，完全符合只返回 %d，部分符合返回中间的整数，完全不对返回最低分。返回的是本题得分，不要把标准答案再写一遍。只返回一个整数。", item.Answer, item.MaxScore, item.MaxScore),
-				System:         []gateway.SystemBlock{{Text: "沿用上一轮对话。现在只给自己的上一轮回答打分，只返回一个整数。"}},
-				Thinking:       gradeThinking(q.Model),
-				MaxTokens:      256,
-				Stream:         true,
-				TimeoutSeconds: q.Timeout,
-			})
-			if ge == nil && grade.Err == "" {
-				scored, ok := iq.ParseSelfScore(grade.Answer, item.MaxScore)
-				if !ok && gateway.IsClaude(q.Model) {
-					scored, ok = iq.ParseSelfScore(grade.ThinkingText, item.MaxScore)
-				}
-				if ok {
-					earned = scored
-					half = false
-					if scored > 0 {
-						tags = []string{"自评"}
-					} else {
-						tags = nil
-					}
-				}
-			}
-		}
 		v.Earned = earned
 		v.Half = half
-		if tags == nil {
-			tags = []string{}
+		mergedTags := make([]string, 0, len(tags)+len(visionMetaTags))
+		seenTag := map[string]bool{}
+		for _, tg := range tags {
+			if tg != "" && !seenTag[tg] {
+				seenTag[tg] = true
+				mergedTags = append(mergedTags, tg)
+			}
 		}
-		v.Tags = tags
+		for _, tg := range visionMetaTags {
+			if tg != "" && !seenTag[tg] {
+				seenTag[tg] = true
+				mergedTags = append(mergedTags, tg)
+			}
+		}
+		v.Tags = mergedTags
 	}
 	raw, _ := json.Marshal(sanitize(v, q.Key))
 	_ = json.Unmarshal(raw, &v)
@@ -1649,8 +1752,17 @@ func visionQuestion(list []iq.Question) (iq.Question, bool) {
 	return iq.Question{}, false
 }
 
+func hasQuestionTag(tags []string, want string) bool {
+	for _, tg := range tags {
+		if tg == want {
+			return true
+		}
+	}
+	return false
+}
+
 // visionResult scores the two dimensions separately: whether the image was
-// read at all (50) and whether the closing digits were summed correctly (50).
+// read at all (50) and whether the closing prices were summed correctly (50).
 func visionResult(item iq.Question, v QuestionResult, e error) map[string]any {
 	v.Prompt = "" // 题面只在图上，报告里不再回显文字。
 	recognized := e == nil && v.Error == "" && !v.Skipped && iq.NumericAnswer(v.Answer)
@@ -1662,6 +1774,11 @@ func visionResult(item iq.Question, v QuestionResult, e error) map[string]any {
 	if item.MaxScore > 0 {
 		answer = (v.Earned*50 + item.MaxScore/2) / item.MaxScore
 	}
+	note := "识图 50 分看图片是否被接受并读出一个整数；答对 50 分按 40 根 K 线收盘价的个位数字之和判分，误差 ±2 记一半。"
+	isV2 := hasQuestionTag(item.Tags, "版式:v2-20bar-sum")
+	if isV2 {
+		note = "识图连通 50 分看图片是否被接受并读出整数；精读 50 分按 20 根 K 线收盘价之和判分（全对 50，误差 ≤2 记 40，≤5 记 25）。主分仅计识图连通性，精读归入能力实测。"
+	}
 	out := map[string]any{
 		"score": seen + answer, "max": 100,
 		"recognized": recognized, "recognized_score": seen, "recognized_max": 50,
@@ -1669,7 +1786,10 @@ func visionResult(item iq.Question, v QuestionResult, e error) map[string]any {
 		"correct": v.Earned == item.MaxScore && !v.Skipped,
 		"half":    v.Half, "earned": v.Earned, "question_max": item.MaxScore,
 		"skipped": v.Skipped, "question": v,
-		"note": "识图 50 分看图片是否被接受并读出一个整数；答对 50 分按 40 根 K 线收盘价的个位数字之和判分，误差 ±2 记一半。",
+		"note": note,
+	}
+	if isV2 {
+		out["chart_version"] = "v2-20bar-sum"
 	}
 	if v.Error != "" {
 		out["error"] = v.Error
@@ -1749,17 +1869,112 @@ func iqThinking(model string) *gateway.ThinkingConfig {
 	return nil
 }
 
-// gradeThinking 给“自评打分”这一步挑 thinking 配置。
-//
-// 以前这里固定发 thinking.type=disabled，但 claude-opus-5-5 明确拒绝该值
-// （400: "thinking.type.disabled" is not supported for this model），导致该题
-// 自评环节报错、分数拿不回来。实测 claude-sonnet-5 / sonnet-4-5 / opus-4-6 /
-// haiku-4-5 都接受 disabled，唯独 opus-5-5 不行。
-//
-// 打分只要一个整数，不需要思考。统一不传 thinking 字段，让上游用默认行为：
-// 实测五个模型“不传”全部 200，是最稳的一档。
-func gradeThinking(model string) *gateway.ThinkingConfig {
-	return nil
+func cloneClientIdentity(g gateway.Client) gateway.Client {
+	g.ClientDeviceID, g.ClientSessionID = gateway.NewClientIdentity()
+	return g
+}
+
+var visionIntRe = regexp.MustCompile(`-?\d+`)
+
+func parseVisionInt(raw string) (int, bool) {
+	slot, tail := iq.ExtractAnswer(raw)
+	for _, s := range []string{slot, tail} {
+		if strings.TrimSpace(s) == "" {
+			continue
+		}
+		cleaned := strings.NewReplacer(",", "", "，", "", " ", "", "\t", "").Replace(s)
+		if ms := visionIntRe.FindAllString(cleaned, -1); len(ms) > 0 {
+			pick := ms[0]
+			if s == tail && slot == "" {
+				pick = ms[len(ms)-1]
+			}
+			if n, err := strconv.Atoi(pick); err == nil {
+				return n, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// visionPlausible verifies that a "recognized" vision reading is not a blind
+// out-of-range guess (e.g. replying "42" to a ~2200 v2 20-bar K-line chart).
+// Synthetic test fixtures that omit vision.question stay compatible.
+func visionPlausible(m map[string]any) bool {
+	if earned, ok := asInt(m["earned"]); ok && earned > 0 {
+		return true
+	}
+	var expectedStr, answerStr string
+	qEarned := 0
+	hasQuestion := false
+	switch q := m["question"].(type) {
+	case map[string]any:
+		hasQuestion = true
+		expectedStr, _ = q["expected"].(string)
+		answerStr, _ = q["answer"].(string)
+		qEarned, _ = asInt(q["earned"])
+	case QuestionResult:
+		hasQuestion = true
+		expectedStr = q.Expected
+		answerStr = q.Answer
+		qEarned = q.Earned
+	}
+	if qEarned > 0 {
+		return true
+	}
+	if !hasQuestion {
+		return true
+	}
+	want, err := strconv.Atoi(strings.TrimSpace(expectedStr))
+	if err != nil || want <= 0 {
+		return true
+	}
+	got, ok := parseVisionInt(answerStr)
+	if !ok {
+		return false
+	}
+	chartVersion, _ := m["chart_version"].(string)
+	if chartVersion == "v2-20bar-sum" || want > 360 {
+		return math.Abs(float64(got-want)) <= float64(want)*0.25
+	}
+	return got >= 0 && got <= 360
+}
+
+const (
+	channelTotalReason = "渠道真实度总分 100，仅计指纹、注入、工具、联网、思维链、识图连通及原厂/深度协议校验，不因模型原生推理或密图精度扣分；推理与识图精读单独展示在模型能力实测。"
+	abilityTotalReason = "本次仅检测识图与推理，按推理 62% 与识图 38% 合成能力分（满分 100）。"
+	capabilityNote     = "推理表现与 K 线精读反映模型原生能力，不计入渠道真实度总分；仅当缺少数字指纹核验且推理低于 40 分时触发异常预警。"
+)
+
+// CapabilitySummary summarizes native model reasoning & chart-reading ability
+// separately from the channel authenticity main score.
+type CapabilitySummary struct {
+	Score         int    `json:"score"`
+	Max           int    `json:"max"`
+	IQScore       *int   `json:"iq_score,omitempty"`
+	IQComplete    bool   `json:"iq_complete,omitempty"`
+	VisionScore   *int   `json:"vision_score,omitempty"`
+	VisionRead    *int   `json:"vision_read,omitempty"`
+	VisionReadMax int    `json:"vision_read_max,omitempty"`
+	LowAlert      bool   `json:"low_alert,omitempty"`
+	Note          string `json:"note,omitempty"`
+}
+
+func isAbilityOnlySelection(selected map[string]bool) bool {
+	if selected == nil {
+		return false
+	}
+	if !selected["iq"] && !selected["vision"] {
+		return false
+	}
+	return !selected["fingerprint"] &&
+		!selected["injection"] &&
+		!selected["tools"] &&
+		!selected["web"] &&
+		!selected["thinking"] &&
+		!selected["cache"] &&
+		!selected["deepseek_official"] &&
+		!selected["kimi_kvv"] &&
+		!selected["gpt_official"]
 }
 
 func buildTotal(v Verdict, model string) integrity.Total {
@@ -1767,32 +1982,44 @@ func buildTotal(v Verdict, model string) integrity.Total {
 }
 
 func buildTotalFor(v Verdict, model string, selected map[string]bool) integrity.Total {
+	abilityOnly := isAbilityOnlySelection(selected)
+	want := func(id string) bool { return selected == nil || selected[id] }
+
+	fpApply := want("fingerprint")
 	fpPoints, fpKnown := 0, false
 	if m, ok := v.Fingerprint.(map[string]any); ok {
 		errText, _ := m["error"].(string)
 		if errText == "" {
-			fpKnown = true
-			family, _ := m["family"].(string)
-			top, _ := m["top_model"].(string)
-			used, _ := asInt(m["used_outputs"])
-			// A near-tie between two candidates is not evidence of dilution.
-			// Without this guard gpt-6.1-sol and gpt-6-astra, whose endpoints
-			// produce near-identical number distributions, marked each other as
-			// diluted on roughly one in six live draws.
-			lowConfidence, _ := m["low_confidence"].(bool)
-			got := integrity.FingerprintFamily(family)
 			basis, _ := m["basis"].(string)
-			prob, _ := m["top_prob"].(float64)
-			// Only a numeric baseline that pins a different model outright may
-			// cost points. Behavioral attribution, close candidates and thin
-			// samples keep the section whole, so it never scores on guesswork.
-			confirmed := !lowConfidence && integrity.Confirmed(basis, prob) &&
-				integrity.FingerprintState(model, family, top) != integrity.FingerprintMatch
-			if used >= 3 && got != "" && got != "unknown" {
-				if confirmed {
-					fpPoints = 0
-				} else {
-					fpPoints = 10
+			if basis == "behavioral" {
+				// Behavioral fallback has no numeric baseline: exclude it from
+				// the weighted channel score instead of awarding a free 10/10.
+				fpApply = false
+				fpKnown = false
+				fpPoints = 0
+			} else {
+				fpKnown = true
+				family, _ := m["family"].(string)
+				top, _ := m["top_model"].(string)
+				used, _ := asInt(m["used_outputs"])
+				// A near-tie between two candidates is not evidence of dilution.
+				// Without this guard gpt-6.1-sol and gpt-6-astra, whose endpoints
+				// produce near-identical number distributions, marked each other as
+				// diluted on roughly one in six live draws.
+				lowConfidence, _ := m["low_confidence"].(bool)
+				got := integrity.FingerprintFamily(family)
+				prob, _ := m["top_prob"].(float64)
+				// Only a numeric baseline that pins a different model outright may
+				// cost points. Close candidates and thin samples keep the section
+				// whole, so it never scores on guesswork.
+				confirmed := !lowConfidence && integrity.Confirmed(basis, prob) &&
+					integrity.FingerprintState(model, family, top) != integrity.FingerprintMatch
+				if used >= 3 && got != "" && got != "unknown" {
+					if confirmed {
+						fpPoints = 0
+					} else {
+						fpPoints = 10
+					}
 				}
 			}
 		}
@@ -1811,16 +2038,30 @@ func buildTotalFor(v Verdict, model string, selected map[string]bool) integrity.
 		visionApply = selected["vision"]
 	}
 	visionPoints, visionKnown := 0, false
+	visionRecognized := false
 	if m, ok := v.Vision.(map[string]any); ok {
 		visionKnown = true
-		if errText, _ := m["error"].(string); errText == "" {
+		errText, _ := m["error"].(string)
+		skipped, _ := m["skipped"].(bool)
+		if errText == "" {
 			if n, ok := asInt(m["score"]); ok {
 				visionPoints = n
+			}
+			if !skipped {
+				baseRec := false
+				if rec, hasRec := m["recognized"].(bool); hasRec {
+					baseRec = rec
+				} else if visionPoints >= 50 {
+					baseRec = true
+				}
+				if baseRec && visionPlausible(m) {
+					visionRecognized = true
+				}
 			}
 		}
 	}
 	if !visionApply {
-		visionKnown, visionPoints = false, 0
+		visionKnown, visionPoints, visionRecognized = false, 0, false
 	}
 	injApply := true
 	injPoints, injKnown := 0, false
@@ -1862,9 +2103,8 @@ func buildTotalFor(v Verdict, model string, selected map[string]bool) integrity.
 	if cacheApply {
 		cachePoints, cacheKnown = boolPart(v.Cache)
 	}
-	want := func(id string) bool { return selected == nil || selected[id] }
 	if !want("fingerprint") {
-		fpKnown, fpPoints = false, 0
+		fpApply, fpKnown, fpPoints = false, false, 0
 	}
 	if !want("iq") {
 		iqKnown, iqPoints = false, 0
@@ -1884,17 +2124,20 @@ func buildTotalFor(v Verdict, model string, selected map[string]bool) integrity.
 	}
 	if selected != nil {
 		cacheApply = selected["cache"]
+		if v.Conversation != nil && v.Cache == nil {
+			cacheApply = false
+		}
 	}
 	penalized := antiCheatPenalizedParts(v.AntiCheat)
 	if len(penalized) > 0 {
 		if penalized["fingerprint"] && want("fingerprint") {
-			fpKnown, fpPoints = true, 0
+			fpApply, fpKnown, fpPoints = true, true, 0
 		}
 		if penalized["iq"] && want("iq") {
 			iqKnown, iqPoints = true, 0
 		}
 		if penalized["vision"] && visionApply {
-			visionKnown, visionPoints = true, 0
+			visionKnown, visionPoints, visionRecognized = true, 0, false
 		}
 		if penalized["injection"] && want("injection") {
 			injApply, injKnown, injPoints = true, true, 0
@@ -1912,10 +2155,28 @@ func buildTotalFor(v Verdict, model string, selected map[string]bool) integrity.
 			cacheKnown, cachePoints = true, 0
 		}
 	}
+
+	var iqPart, visionPart integrity.Part
+	if abilityOnly {
+		iqPart = integrity.Part{Key: "iq", Label: "推理表现", Applicable: want("iq"), Known: iqKnown, Points: iqPoints, MaxPoints: 100, Weight: 24}
+		visionPart = integrity.Part{Key: "vision", Label: "识图能力", Applicable: visionApply, Known: visionKnown, Points: visionPoints, MaxPoints: 100, Weight: 15}
+	} else {
+		if penalized["iq"] && want("iq") {
+			iqPart = integrity.Part{Key: "iq", Label: "推理表现", Applicable: true, Known: true, Points: 0, MaxPoints: 100, Weight: 24}
+		} else {
+			iqPart = integrity.Part{Key: "iq", Label: "推理表现", Applicable: false, Known: false, Points: 0, MaxPoints: 100}
+		}
+		visionConnect := 0
+		if visionRecognized {
+			visionConnect = 1
+		}
+		visionPart = integrity.Part{Key: "vision", Label: "识图连通", Applicable: visionApply, Known: visionKnown, Points: visionConnect, MaxPoints: 1, Weight: 8}
+	}
+
 	parts := []integrity.Part{
-		{Key: "fingerprint", Label: "模型指纹归因", Applicable: want("fingerprint"), Known: fpKnown, Points: fpPoints, MaxPoints: 10},
-		{Key: "iq", Label: "推理表现", Applicable: want("iq"), Known: iqKnown, Points: iqPoints, MaxPoints: 100},
-		{Key: "vision", Label: "识图能力", Applicable: visionApply, Known: visionKnown, Points: visionPoints, MaxPoints: 100},
+		{Key: "fingerprint", Label: "模型指纹归因", Applicable: fpApply, Known: fpKnown, Points: fpPoints, MaxPoints: 10},
+		iqPart,
+		visionPart,
 		{Key: "injection", Label: "注入大小", Applicable: injApply, Known: injKnown, Points: injPoints, MaxPoints: 10},
 		{Key: "tools", Label: "工具调用", Applicable: want("tools"), Known: toolKnown, Points: toolPoints, MaxPoints: 1},
 		{Key: "web", Label: "联网检测", Applicable: webApply, Known: webKnown, Points: webPoints, MaxPoints: 1},
@@ -1925,7 +2186,160 @@ func buildTotalFor(v Verdict, model string, selected map[string]bool) integrity.
 	parts = append(parts, claudeChannelParts(v, model, want("thinking"), penalized)...)
 	parts = append(parts, deepseekChannelParts(v, model, selected)...)
 	parts = append(parts, kimiChannelParts(v, model, selected)...)
-	return integrity.Compose(parts)
+	parts = append(parts, gptChannelParts(v, model, selected)...)
+	total := integrity.Compose(parts)
+	if abilityOnly {
+		total.Mode = "ability"
+		total.Reason = abilityTotalReason
+	} else {
+		total.Mode = "channel"
+		total.Reason = channelTotalReason
+	}
+	return total
+}
+
+func buildCapability(v Verdict, model string, selected map[string]bool) *CapabilitySummary {
+	want := func(id string) bool { return selected == nil || selected[id] }
+	var iqScore *int
+	iqComplete := false
+	iqErrored := false
+	if want("iq") {
+		if m, ok := v.IQ.(map[string]any); ok {
+			if c, ok := m["complete"].(bool); ok {
+				iqComplete = c
+			}
+			iqErrored = iqQuestionsErrored(m["per_question"])
+			if n, ok := asInt(m["score"]); ok {
+				if n < 0 {
+					n = 0
+				}
+				if n > 100 {
+					n = 100
+				}
+				iqScore = &n
+			}
+		}
+	}
+	var visionScore *int
+	var visionRead *int
+	visionReadMax := 0
+	if want("vision") {
+		if m, ok := v.Vision.(map[string]any); ok {
+			errText, _ := m["error"].(string)
+			if n, ok := asInt(m["score"]); ok {
+				if errText != "" {
+					n = 0
+				}
+				if n < 0 {
+					n = 0
+				}
+				if n > 100 {
+					n = 100
+				}
+				visionScore = &n
+			}
+			if ans, ok := asInt(m["answer_score"]); ok {
+				if errText != "" {
+					ans = 0
+				}
+				if ans < 0 {
+					ans = 0
+				}
+				visionReadMax = 50
+				if am, ok := asInt(m["answer_max"]); ok && am > 0 {
+					visionReadMax = am
+				}
+				if ans > visionReadMax {
+					ans = visionReadMax
+				}
+				visionRead = &ans
+			}
+		}
+	}
+	if iqScore == nil && visionScore == nil {
+		return nil
+	}
+	score := 0
+	switch {
+	case iqScore != nil && visionScore != nil:
+		score = int(math.Round(float64((*iqScore)*24+(*visionScore)*15) / 39.0))
+	case iqScore != nil:
+		score = *iqScore
+	default:
+		score = *visionScore
+	}
+	if score < 0 {
+		score = 0
+	}
+	if score > 100 {
+		score = 100
+	}
+	fpConfirmedMatch := false
+	if !antiCheatPenalizedParts(v.AntiCheat)["fingerprint"] {
+		if m, ok := v.Fingerprint.(map[string]any); ok {
+			errText, _ := m["error"].(string)
+			basis, _ := m["basis"].(string)
+			lowConfidence, _ := m["low_confidence"].(bool)
+			used, _ := asInt(m["used_outputs"])
+			family, _ := m["family"].(string)
+			top, _ := m["top_model"].(string)
+			got := integrity.FingerprintFamily(family)
+			if errText == "" && basis == "numeric" && !lowConfidence && used >= 3 &&
+				got != "" && got != "unknown" && strings.TrimSpace(top) != "" &&
+				integrity.FingerprintState(model, family, top) == integrity.FingerprintMatch {
+				fpConfirmedMatch = true
+			}
+		}
+	}
+	lowAlert := iqScore != nil && *iqScore < 40 && !iqErrored && !fpConfirmedMatch
+	return &CapabilitySummary{
+		Score:         score,
+		Max:           100,
+		IQScore:       iqScore,
+		IQComplete:    iqComplete,
+		VisionScore:   visionScore,
+		VisionRead:    visionRead,
+		VisionReadMax: visionReadMax,
+		LowAlert:      lowAlert,
+		Note:          capabilityNote,
+	}
+}
+
+func iqQuestionsErrored(raw any) bool {
+	total, errored := 0, 0
+	check := func(skipped bool, errText string) {
+		if skipped {
+			return
+		}
+		total++
+		if strings.TrimSpace(errText) != "" {
+			errored++
+		}
+	}
+	switch list := raw.(type) {
+	case []QuestionResult:
+		for _, q := range list {
+			check(q.Skipped, q.Error)
+		}
+	case []map[string]any:
+		for _, q := range list {
+			skipped, _ := q["skipped"].(bool)
+			errText, _ := q["error"].(string)
+			check(skipped, errText)
+		}
+	case []any:
+		for _, item := range list {
+			switch q := item.(type) {
+			case QuestionResult:
+				check(q.Skipped, q.Error)
+			case map[string]any:
+				skipped, _ := q["skipped"].(bool)
+				errText, _ := q["error"].(string)
+				check(skipped, errText)
+			}
+		}
+	}
+	return total > 0 && errored*2 > total
 }
 
 func boolPart(v any) (int, bool) {
