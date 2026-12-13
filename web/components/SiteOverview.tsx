@@ -68,7 +68,7 @@ export default function SiteOverview() {
       <div className="seo-overview-head">
         <div>
           <span className="step">{tr("中转站检测说明")}</span>
-          <h2 id="seo-overview-title">{tr("关于掺水检测站（chanshui.dev）")}</h2>
+          <h2 id="seo-overview-title">{tr("关于掺水检测站（chanshui.cc）")}</h2>
         </div>
         <div className="seo-overview-links">
           <Link href="/docs">{tr("浏览公共检测 API")}</Link>

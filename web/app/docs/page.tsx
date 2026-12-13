@@ -23,7 +23,7 @@ type PublicCountState =
   | { status: "ready"; value: number }
   | { status: "error" };
 
-const DEFAULT_ORIGIN = "https://chanshui.dev";
+const DEFAULT_ORIGIN = "https://chanshui.cc";
 
 const PRESETS: { id: PresetId; label: string; sections: "all" | string[] }[] = [
   { id: "all", label: "全量检测", sections: "all" },

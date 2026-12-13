@@ -264,12 +264,12 @@ export const homeRows: [string, string, string, string, string, string][] = [
     "Об аудите шлюзов",
   ],
   [
-    "关于掺水检测站（chanshui.dev）",
-    "About Chanshui (chanshui.dev)",
-    "關於摻水檢測站（chanshui.dev）",
-    "Chanshui 検証サイト（chanshui.dev）について",
-    "Chanshui 검증 사이트(chanshui.dev) 소개",
-    "О сервисе Chanshui (chanshui.dev)",
+    "关于掺水检测站（chanshui.cc）",
+    "About Chanshui (chanshui.cc)",
+    "關於摻水檢測站（chanshui.cc）",
+    "Chanshui 検証サイト（chanshui.cc）について",
+    "Chanshui 검증 사이트(chanshui.cc) 소개",
+    "О сервисе Chanshui (chanshui.cc)",
   ],
   [
     "开源免费的大模型中转站检测与 API 审计检测站，面向 Claude、DeepSeek、Kimi、GPT、Gemini 等主流接口，用公开可复现的探针核验降智、偷换模型、隐藏注入与协议改写。",

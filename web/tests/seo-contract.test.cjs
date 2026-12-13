@@ -8,17 +8,17 @@ const WEB_ROOT = path.join(__dirname, "..");
 test("SEO assets exist in web/public with valid robots, sitemap, llms, manifest, and icons", () => {
   const pub = path.join(WEB_ROOT, "public");
   const robots = fs.readFileSync(path.join(pub, "robots.txt"), "utf8");
-  assert.match(robots, /Sitemap:\s*https:\/\/chanshui\.dev\/sitemap\.xml/);
+  assert.match(robots, /Sitemap:\s*https:\/\/chanshui\.cc\/sitemap\.xml/);
   assert.match(robots, /Disallow:\s*\/admin/);
   assert.match(robots, /Disallow:\s*\/api\//);
 
   const sitemap = fs.readFileSync(path.join(pub, "sitemap.xml"), "utf8");
-  assert.match(sitemap, /<loc>https:\/\/chanshui\.dev\/<\/loc>/);
-  assert.match(sitemap, /<loc>https:\/\/chanshui\.dev\/docs<\/loc>/);
-  assert.match(sitemap, /<loc>https:\/\/chanshui\.dev\/history<\/loc>/);
+  assert.match(sitemap, /<loc>https:\/\/chanshui\.cc\/<\/loc>/);
+  assert.match(sitemap, /<loc>https:\/\/chanshui\.cc\/docs<\/loc>/);
+  assert.match(sitemap, /<loc>https:\/\/chanshui\.cc\/history<\/loc>/);
 
   const llms = fs.readFileSync(path.join(pub, "llms.txt"), "utf8");
-  assert.match(llms, /chanshui\.dev/);
+  assert.match(llms, /chanshui\.cc/);
   assert.match(llms, /kiss-kedaya\/chanshui/);
 
   const manifest = JSON.parse(fs.readFileSync(path.join(pub, "manifest.webmanifest"), "utf8"));
@@ -52,8 +52,8 @@ test("Every route layout has unique, non-short titles and descriptions, canonica
   assert.match(files.root, /application\/ld\+json/);
   assert.match(files.root, /og-image\.png/);
   assert.match(files.root, /summary_large_image/);
-  assert.match(files.docs, /canonical:\s*"https:\/\/chanshui\.dev\/docs"/);
-  assert.match(files.history, /canonical:\s*"https:\/\/chanshui\.dev\/history"/);
+  assert.match(files.docs, /canonical:\s*"https:\/\/chanshui\.cc\/docs"/);
+  assert.match(files.history, /canonical:\s*"https:\/\/chanshui\.cc\/history"/);
   assert.match(files.admin, /index:\s*false/);
 
   // History static boot fallback must include an <h1> so SSR HTML never lacks an h1 tag.

@@ -79,12 +79,12 @@ func main() {
 			w.Header().Set("X-Robots-Tag", "noindex, nofollow")
 		case cleaned == "/" || cleaned == "/index.html" || cleaned == "/docs" || cleaned == "/docs.html" || cleaned == "/history" || cleaned == "/history.html":
 			cache = "public, no-cache, must-revalidate"
-			canon := "https://chanshui.dev/"
+			canon := "https://chanshui.cc/"
 			switch cleaned {
 			case "/docs", "/docs.html":
-				canon = "https://chanshui.dev/docs"
+				canon = "https://chanshui.cc/docs"
 			case "/history", "/history.html":
-				canon = "https://chanshui.dev/history"
+				canon = "https://chanshui.cc/history"
 			}
 			w.Header().Set("Link", fmt.Sprintf("<%s>; rel=\"canonical\"", canon))
 		}
