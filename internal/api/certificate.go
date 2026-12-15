@@ -118,6 +118,21 @@ func extractCertFields(verdict json.RawMessage) (score int, mode string, scoring
 	return score, mode, scoringVersion, hasScore
 }
 
+func extractLegacyTotalScore(verdict json.RawMessage) (int, bool) {
+	var doc struct {
+		GPTOfficial *struct {
+			LegacyTotalScore *int `json:"legacy_total_score"`
+		} `json:"gpt_official"`
+	}
+	if len(verdict) == 0 || json.Unmarshal(verdict, &doc) != nil {
+		return 0, false
+	}
+	if doc.GPTOfficial == nil || doc.GPTOfficial.LegacyTotalScore == nil {
+		return 0, false
+	}
+	return *doc.GPTOfficial.LegacyTotalScore, true
+}
+
 func certVerifyURL(reportID, sig string) string {
 	return fmt.Sprintf("https://%s/history?id=%s&verify=%s", certIssuer, reportID, sig)
 }
@@ -159,6 +174,9 @@ func (s *Server) lookupReportForCert(id string) (*reportLookup, int) {
 			return nil, http.StatusGone
 		}
 		verdict, _ := json.Marshal(t.Verdict)
+		if reconciled, _, changed := reconcileGPTVerdictJSON(t.Model, verdict); changed {
+			verdict = reconciled
+		}
 		return &reportLookup{
 			ReportID:  t.ID,
 			Model:     t.Model,
@@ -173,13 +191,17 @@ func (s *Server) lookupReportForCert(id string) (*reportLookup, int) {
 			if rec.ExpiresAt <= time.Now().Unix() {
 				return nil, http.StatusGone
 			}
+			verdict := rec.Verdict
+			if reconciled, _, changed := reconcileGPTVerdictJSON(rec.Model, verdict); changed {
+				verdict = reconciled
+			}
 			return &reportLookup{
 				ReportID:  rec.ReportID,
 				Model:     rec.Model,
 				CreatedAt: rec.CreatedAt,
 				Status:    rec.Status,
 				ExpiresAt: rec.ExpiresAt,
-				Verdict:   rec.Verdict,
+				Verdict:   verdict,
 			}, http.StatusOK
 		}
 	}
@@ -212,13 +234,40 @@ func (s *Server) verifyReport(w http.ResponseWriter, r *http.Request) {
 
 	verified := true
 	tampered := false
+	superseded := false
+	origin, hasOrigin := extractRescoreOrigin(rep.Verdict)
 	if gotSig := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("sig"))); gotSig != "" {
 		verified = len(gotSig) == len(expectedSig) && subtle.ConstantTimeCompare([]byte(gotSig), []byte(expectedSig)) == 1
+		if !verified {
+			if legacyScore, ok := extractLegacyTotalScore(rep.Verdict); ok && legacyScore != score {
+				svs := []string{scoringVersion}
+				if hasOrigin && origin.ScoringVersion != scoringVersion {
+					svs = append(svs, origin.ScoringVersion)
+				}
+				for _, sv := range svs {
+					legacySig := certSig(s.certSecret, rep.ReportID, rep.CreatedAt, rep.Model, legacyScore, sv)
+					if len(gotSig) == len(legacySig) && subtle.ConstantTimeCompare([]byte(gotSig), []byte(legacySig)) == 1 {
+						verified = true
+						break
+					}
+				}
+			}
+		}
+		if !verified && hasOrigin {
+			for _, sv := range []string{origin.ScoringVersion, scoringVersion} {
+				originSig := certSig(s.certSecret, rep.ReportID, rep.CreatedAt, rep.Model, origin.Score, sv)
+				if len(gotSig) == len(originSig) && subtle.ConstantTimeCompare([]byte(gotSig), []byte(originSig)) == 1 {
+					verified, superseded = true, true
+					break
+				}
+			}
+		}
 		tampered = !verified
 	}
-	reply(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"verified":        verified,
 		"tampered":        tampered,
+		"superseded":      superseded,
 		"issuer":          certIssuer,
 		"cert_no":         cno,
 		"report_id":       rep.ReportID,
@@ -230,7 +279,36 @@ func (s *Server) verifyReport(w http.ResponseWriter, r *http.Request) {
 		"expires_at":      rep.ExpiresAt,
 		"sig":             expectedSig,
 		"verify_url":      vurl,
-	})
+	}
+	if superseded {
+		resp["original_score"] = origin.Score
+		resp["original_scoring_version"] = origin.ScoringVersion
+		resp["rescored_at"] = origin.At
+	}
+	reply(w, http.StatusOK, resp)
+}
+
+type rescoreOrigin struct {
+	Score          int
+	ScoringVersion string
+	At             string
+}
+
+// extractRescoreOrigin returns the pre-rescore score/scoring_version recorded
+// by the historical rescore so certificates issued before it stay verifiable
+// (reported as superseded rather than tampered).
+func extractRescoreOrigin(verdict json.RawMessage) (rescoreOrigin, bool) {
+	var doc struct {
+		Rescore *struct {
+			FromScore          *int   `json:"from_score"`
+			FromScoringVersion string `json:"from_scoring_version"`
+			At                 string `json:"at"`
+		} `json:"rescore"`
+	}
+	if len(verdict) == 0 || json.Unmarshal(verdict, &doc) != nil || doc.Rescore == nil || doc.Rescore.FromScore == nil {
+		return rescoreOrigin{}, false
+	}
+	return rescoreOrigin{Score: *doc.Rescore.FromScore, ScoringVersion: doc.Rescore.FromScoringVersion, At: doc.Rescore.At}, true
 }
 
 func (s *Server) reportBadge(w http.ResponseWriter, r *http.Request) {

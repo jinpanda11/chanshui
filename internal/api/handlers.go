@@ -92,6 +92,10 @@ type Request struct {
 	// ForceCache measures whether the upstream writes cache without
 	// cache_control. Costs about 48k input tokens.
 	ForceCache bool `json:"force_cache,omitempty"`
+	// Pelican opts into the animated inline-SVG pelican-on-bicycle probe
+	// (binding to the prior K-line vision sum when vision ran, or a dynamic
+	// 4-digit code otherwise). Default false so standard/deep runs stay fast.
+	Pelican bool `json:"pelican,omitempty"`
 	// IQVisionOnly runs only the reasoning paper (Q1–Q9) and vision chart check,
 	// skipping fingerprint, injection, tools, web, knowledge, thinking, cache,
 	// and Claude deep/force-cache checks.
@@ -124,6 +128,7 @@ type Verdict struct {
 	KimiKVV          any                    `json:"kimi_kvv,omitempty"`
 	GPTOfficial      any                    `json:"gpt_official,omitempty"`
 	Vision           any                    `json:"vision"`
+	Pelican          any                    `json:"pelican,omitempty"`
 	Conversation     any                    `json:"conversation,omitempty"`
 	Cache            any                    `json:"cache"`
 	Knowledge        any                    `json:"knowledge"`
@@ -247,6 +252,9 @@ func New(store *history.Store, opts Options) (*Server, error) {
 			return nil, e
 		}
 	}
+	s.reconcileLegacyGPTReports()
+	s.backfillPelicanFeatures()
+	s.startFingerprintBackfill()
 	s.cleanup()
 	s.startWorkers()
 	if opts.AutoSync {
@@ -283,6 +291,7 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("GET /api/history/{id}", s.detail)
 	m.HandleFunc("GET /api/reports/{id}", s.report)
 	m.HandleFunc("GET /api/reports/{id}/vision.png", s.visionImage)
+	m.HandleFunc("GET /api/reports/{id}/pelican", s.pelicanGallery)
 	m.HandleFunc("GET /api/reports/{id}/verify", s.verifyReport)
 	m.HandleFunc("GET /api/reports/{id}/badge.svg", s.reportBadge)
 	m.HandleFunc("POST /api/models", s.models)
@@ -324,9 +333,46 @@ func reply(w http.ResponseWriter, status int, v any) {
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }
+
+// normalizeAPIKey trims surrounding whitespace, matching quote pairs, and
+// accidental auth-header prefixes ("Authorization:", "Bearer ", "x-api-key:")
+// case-insensitively before forwarding to upstream gateways.
+func normalizeAPIKey(raw string) string {
+	s := strings.TrimSpace(raw)
+	for i := 0; i < 4 && s != ""; i++ {
+		prev := s
+		for _, pair := range [][2]string{
+			{`"`, `"`},
+			{`'`, `'`},
+			{"`", "`"},
+			{"“", "”"},
+			{"‘", "’"},
+		} {
+			if strings.HasPrefix(s, pair[0]) && strings.HasSuffix(s, pair[1]) && len(s) >= len(pair[0])+len(pair[1]) {
+				s = strings.TrimSpace(s[len(pair[0]) : len(s)-len(pair[1])])
+			}
+		}
+		lower := strings.ToLower(s)
+		switch {
+		case strings.HasPrefix(lower, "authorization:"):
+			s = strings.TrimSpace(s[len("authorization:"):])
+		case strings.HasPrefix(lower, "x-api-key:"):
+			s = strings.TrimSpace(s[len("x-api-key:"):])
+		case len(s) > len("bearer") && strings.HasPrefix(lower, "bearer") && (s[len("bearer")] == ' ' || s[len("bearer")] == '\t'):
+			s = strings.TrimSpace(s[len("bearer"):])
+		case lower == "bearer":
+			s = ""
+		}
+		if s == prev {
+			break
+		}
+	}
+	return s
+}
+
 func (s *Server) validate(q *Request, model bool) error {
 	q.BaseURL = strings.TrimRight(strings.TrimSpace(q.BaseURL), "/")
-	q.Key = strings.TrimSpace(q.Key)
+	q.Key = normalizeAPIKey(q.Key)
 	q.Model = strings.TrimSpace(q.Model)
 	if q.Protocol == "" {
 		q.Protocol = "auto"
@@ -461,7 +507,7 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request) {
 	t := &Task{ID: id, ReportID: id, Status: "queued", BaseURL: q.BaseURL, Model: q.Model, CreatedAt: time.Now().UTC().Format(time.RFC3339), ExpiresAt: time.Now().Add(history.JobTTL).Unix(), controlHash: controlHash(token), visitorHash: visitorHashOf(r), answers: map[string]QuestionResult{}}
 	rng := mathrand.New(mathrand.NewSource(time.Now().UnixNano()))
 	t.Verdict.Protocol = q.Protocol
-	t.Verdict.ScoringVersion = "2026-12-13-v11-channel-split"
+	t.Verdict.ScoringVersion = currentScoringVersion
 	var selected map[string]bool
 	if q.IQVisionOnly {
 		q.Cache = false
@@ -507,6 +553,10 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request) {
 			fastSections = append(fastSections, "gpt_official")
 			t.Probes = append(t.Probes, Probe{ID: "gpt_official", Name: "GPT 官方协议", Status: "queued"})
 		}
+		if q.Pelican {
+			fastSections = append(fastSections, "pelican")
+			t.Probes = append(t.Probes, Probe{ID: "pelican", Name: "鹈鹕骑车画图", Status: "queued"})
+		}
 		t.Verdict.Sections = fastSections
 		selected = make(map[string]bool, len(fastSections))
 		for _, sec := range fastSections {
@@ -523,6 +573,9 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request) {
 		}
 		t.questions = append(iq.GenerateBattery(rng), iq.GenChart(rng))
 		t.Probes = []Probe{{ID: "fingerprint", Name: "模型指纹归因", Status: "queued"}, {ID: "injection", Name: "注入大小", Status: "queued"}, {ID: "tools", Name: "工具调用检测", Status: "queued"}, {ID: "web", Name: "联网检测", Status: "queued"}, {ID: "knowledge", Name: "知识截止日期", Status: "queued"}, {ID: "token_inflation", Name: "Token 膨胀检测", Status: "queued"}, {ID: "vision", Name: "识图能力", Status: "queued"}}
+		if q.Pelican {
+			t.Probes = append(t.Probes, Probe{ID: "pelican", Name: "鹈鹕骑车画图", Status: "queued"})
+		}
 		if q.Cache && !q.Conversation {
 			t.Probes = append(t.Probes[:2], append([]Probe{{ID: "cache", Name: "缓存读写验证", Status: "queued"}}, t.Probes[2:]...)...)
 		}
@@ -815,6 +868,9 @@ func (s *Server) visitorMatches(r *http.Request, reportID string) bool {
 }
 
 func (s *Server) reportPayload(id int64, reportID, model, createdAt, status string, expiresAt int64, probes, verdict json.RawMessage) map[string]any {
+	if reconciled, _, changed := reconcileGPTVerdictJSON(model, verdict); changed {
+		verdict = reconciled
+	}
 	payload := map[string]any{
 		"id": id, "report_id": reportID, "job_id": reportID,
 		"model":      model,

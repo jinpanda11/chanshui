@@ -14,8 +14,16 @@ const RetryCount = 3
 // IsClaude gates Anthropic-only configuration and visible reasoning evidence.
 func modelWithoutProvider(model string) string {
 	m := strings.ToLower(strings.TrimSpace(model))
-	// 供应商前缀（deepseek-ai/、openai/、anthropic/）不参与协议判断。
-	if i := strings.IndexByte(m, '/'); i > 0 {
+	// 剥离中转渠道方括号前缀（如 [kiro]claude-haiku-5-5-thinking、[ent-0.1]gemini-4-argon）。
+	for strings.HasPrefix(m, "[") {
+		end := strings.IndexByte(m, ']')
+		if end <= 0 || end+1 >= len(m) {
+			break
+		}
+		m = strings.TrimSpace(m[end+1:])
+	}
+	// 供应商前缀（deepseek-ai/、openai/、anthropic/、Pro/moonshotai/）不参与协议判断。
+	if i := strings.LastIndexByte(m, '/'); i >= 0 {
 		m = m[i+1:]
 	}
 	return m
@@ -32,11 +40,7 @@ func IsClaude(model string) bool {
 //   - 1024: Opus 4.8, Sonnet 5 (exact, not 5.5), Sonnet 4.6/4.5/4, Opus 4.1/4, legacy 3.*
 //   - 512:  Fable 5*, Mythos 5*, Opus 5/5.5, Sonnet 5.5, Haiku 5.5 (default for 5+)
 func ClaudeMinCacheTokens(model string) int {
-	m := strings.ToLower(strings.TrimSpace(model))
-	if i := strings.LastIndexByte(m, '/'); i >= 0 {
-		m = m[i+1:]
-	}
-	m = strings.ReplaceAll(m, ".", "-")
+	m := strings.ReplaceAll(modelWithoutProvider(model), ".", "-")
 	switch {
 	case strings.Contains(m, "opus-4-6"), strings.Contains(m, "4-6-opus"),
 		strings.Contains(m, "opus-4-5"), strings.Contains(m, "4-5-opus"),
@@ -92,10 +96,7 @@ func IsDeepSeek(model string) bool {
 // IsKimi matches Kimi / Moonshot model names (including multi-segment provider
 // prefixes such as Pro/moonshotai/Kimi-K2.5 or accounts/fireworks/models/kimi-k3).
 func IsKimi(model string) bool {
-	m := strings.ToLower(strings.TrimSpace(model))
-	if i := strings.LastIndexByte(m, '/'); i >= 0 {
-		m = m[i+1:]
-	}
+	m := modelWithoutProvider(model)
 	return strings.HasPrefix(m, "kimi") || strings.HasPrefix(m, "moonshot-") || strings.HasPrefix(m, "moonshot.")
 }
 
@@ -116,7 +117,7 @@ func Protocol(model string) string {
 	if IsClaude(m) {
 		return "messages"
 	}
-	if strings.HasPrefix(m, "gpt-") || strings.HasPrefix(m, "o1") || strings.HasPrefix(m, "o3") || strings.HasPrefix(m, "o4") {
+	if strings.HasPrefix(m, "gpt-") || strings.HasPrefix(m, "o1") || strings.HasPrefix(m, "o3") || strings.HasPrefix(m, "o4") || strings.HasPrefix(m, "codex-") || m == "codex" {
 		return "responses"
 	}
 	if strings.HasPrefix(m, "gemini-") || strings.HasPrefix(m, "deepseek-") || strings.HasPrefix(m, "grok-") || strings.HasPrefix(m, "glm-") || IsKimi(model) {
@@ -224,6 +225,17 @@ func (c *Client) CallMessages(ctx context.Context, q CallRequest) (Metrics, erro
 			effortFallback = true
 			adapted = true
 		}
+		// On /v1/responses, some Codex/Astra relays reject stream:false with a
+		// redacted generic 400 (e.g. "请求被拒绝" / "Upstream rejected the request").
+		// When a tool/web probe would otherwise downgrade to chat (or the redacted
+		// relay sentinel matches), retry once with Stream:true first while keeping
+		// ordinary permanent 400/422 errors single-shot.
+		if !adapted && isParamErr && !q.Stream && protocol == "responses" &&
+			(len(q.Tools) > 0 || q.WebSearch || strings.Contains(m.Err, "请求被拒绝") || strings.Contains(lowerErr, "upstream rejected the request")) &&
+			!strings.Contains(lowerErr, "tool_choice") && !strings.Contains(lowerErr, "tools") {
+			q.Stream = true
+			adapted = true
+		}
 		// Some gateways and newer Claude models (Opus 5.5 / Sonnet 5.5 / Fable 5.1+)
 		// reject forced tool selection even though they accept the declared tool.
 		// Drop ForceTool on the current protocol BEFORE falling back to chat so
@@ -239,6 +251,10 @@ func (c *Client) CallMessages(ctx context.Context, q CallRequest) (Metrics, erro
 			toolCompatibility := m.Status == 400 && (len(q.Tools) > 0 || q.WebSearch)
 			if (baseProtocol == "responses" && unsupportedPath) || ((baseProtocol == "responses" || baseProtocol == "messages") && toolCompatibility) {
 				q.protocolOverride = "chat"
+				if len(q.Tools) > 0 {
+					// Chat streaming parser does not assemble delta.tool_calls; keep JSON for chat tool fallback.
+					q.Stream = false
+				}
 				adapted = true
 			}
 		}
@@ -285,9 +301,14 @@ func PermanentRequestError(status int) bool {
 
 func requiresStream(reason string) bool {
 	lower := strings.ToLower(reason)
+	if strings.Contains(reason, "只支持流式") || strings.Contains(reason, "仅支持流式") || strings.Contains(reason, "开启流式") {
+		return true
+	}
 	return strings.Contains(lower, "stream") && (strings.Contains(lower, "streaming is required") ||
-		strings.Contains(lower, "stream must be true") || strings.Contains(lower, "stream=true") ||
-		strings.Contains(lower, `only accepts "stream": true`) || strings.Contains(lower, "only supports streaming"))
+		strings.Contains(lower, "stream must be true") || strings.Contains(lower, "stream must be set to true") ||
+		strings.Contains(lower, "stream=true") || strings.Contains(lower, `set "stream": true`) ||
+		strings.Contains(lower, `only accepts "stream": true`) || strings.Contains(lower, "only accepts streaming") ||
+		strings.Contains(lower, "only supports streaming"))
 }
 
 func isPromptCacheKeyRejectionError(lower string) bool {

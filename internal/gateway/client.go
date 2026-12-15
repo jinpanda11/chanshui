@@ -118,6 +118,7 @@ func betaHeader(req CallRequest) string {
 type ConversationMessage struct {
 	Role         string
 	Content      string
+	Images       []Image
 	CacheControl *CacheControl
 }
 
@@ -153,6 +154,7 @@ type Metrics struct {
 	CacheCreation5m        int
 	CacheCreation1h        int
 	CacheRead              int
+	promptCacheMissTokens  int
 	ThinkLen               int
 	SigLen                 int
 	ThinkingText           string
@@ -270,7 +272,13 @@ func (c *Client) callMessagesOnce(ctx context.Context, req CallRequest) (Metrics
 		Messages:  make([]wireMessage, 0, len(req.History)+1),
 	}
 	for _, message := range req.History {
-		wire.Messages = append(wire.Messages, wireMessage{Role: message.Role, Content: messageContent(message.Content, message.CacheControl)})
+		var content any
+		if len(message.Images) > 0 {
+			content = userContent(nil, message.Content, message.CacheControl, message.Images)
+		} else {
+			content = messageContent(message.Content, message.CacheControl)
+		}
+		wire.Messages = append(wire.Messages, wireMessage{Role: message.Role, Content: content})
 	}
 	if req.PriorSignature != "" {
 		priorText := strings.TrimSpace(req.PriorAnswer)

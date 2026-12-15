@@ -80,6 +80,11 @@ func TestExpandedModelAndFingerprintFamilies(t *testing.T) {
 		{"ergo-1", "ergo"},
 		{"amazon-ergo-pro", "ergo"},
 		{"amazon/ergo-pro", "ergo"},
+		{"[ent-0.1]gemini-4-argon", "gemini"},
+		{"[kiro]claude-haiku-5-5-thinking", "claude"},
+		{"[vt-0.2]openai/gpt-6.2-sol", "gpt"},
+		{"[proxy][sub]deepseek-v4-1-flash-1017", "deepseek"},
+		{"claude-opus-5.5", "claude"},
 	}
 	for _, tc := range modelCases {
 		if got := ModelFamily(tc.model); got != tc.want {
@@ -126,8 +131,11 @@ func TestExpandedModelAndFingerprintFamilies(t *testing.T) {
 
 func TestFingerprintState(t *testing.T) {
 	for _, tc := range []struct{ requested, family, top, want string }{
-		{"deepseek-v4.1-flash-1017", "deepseek", "deepseek-flash", FingerprintMatch},
-		{"deepseek-flash", "deepseek", "deepseek-v4.1-flash-1017", FingerprintMatch},
+		{"deepseek-v4.1-flash-1214", "deepseek", "deepseek-flash", FingerprintMatch},
+		{"deepseek-flash", "deepseek", "deepseek-v4.1-flash-1214", FingerprintMatch},
+		{"deepseek-v4.1-flash-1017", "deepseek", "deepseek-flash", FingerprintSuspicious},
+		{"deepseek-flash", "deepseek", "deepseek-v4.1-flash-1017", FingerprintSuspicious},
+		{"deepseek-v4.1-flash", "deepseek", "deepseek-v4.1-flash-1214", FingerprintMatch},
 		{"deepseek-v4.1-flash", "deepseek", "deepseek-v4.1-flash-0910", FingerprintMatch},
 		{"deepseek-v4.1-flash-0910", "deepseek", "deepseek-flash", FingerprintSuspicious},
 		{"deepseek-flash", "deepseek", "deepseek-v4.1-flash-0910", FingerprintSuspicious},
@@ -144,6 +152,11 @@ func TestFingerprintState(t *testing.T) {
 		{"gpt-6-sol", "claude", "claude-opus-4-6", FingerprintFake},
 		{"gemini-2.5-pro", "unknown", "", FingerprintMatch},
 		{"GPT-5.4", "openai", "gpt-5.4", FingerprintMatch},
+		{"[kiro]claude-haiku-5-5-thinking", "claude", "claude-haiku-5-5", FingerprintMatch},
+		{"[kiro]claude-haiku-5-5-nothinking", "claude", "claude-haiku-5-5", FingerprintMatch},
+		{"[ent-0.1]gemini-4-argon", "gemini", "gemini-4-argon", FingerprintMatch},
+		{"deepseek-v4-1-flash-1017", "deepseek", "deepseek-v4.1-flash-1017", FingerprintMatch},
+		{"claude-opus-5.5", "claude", "claude-opus-5-5", FingerprintMatch},
 	} {
 		if got := FingerprintState(tc.requested, tc.family, tc.top); got != tc.want {
 			t.Errorf("%s -> %s (%s) = %s, want %s", tc.requested, tc.family, tc.top, got, tc.want)
@@ -168,5 +181,76 @@ func TestPresentedScore(t *testing.T) {
 	}
 	if got := PresentedScore(20, 32, 32, FingerprintFake); got != 0 {
 		t.Fatalf("floor %d", got)
+	}
+}
+
+func TestRequiresVisionAccuracy(t *testing.T) {
+	cases := []struct {
+		model string
+		want  bool
+	}{
+		// Claude 5+ (must score full K-line vision accuracy, weight 15)
+		{"claude-opus-5", true},
+		{"claude-opus-5-5", true},
+		{"claude-opus-5.5", true},
+		{"claude-opus-5-5-20260901", true},
+		{"claude-sonnet-5", true},
+		{"claude-sonnet-5-5", true},
+		{"claude-haiku-5", true},
+		{"claude-haiku-5-5", true},
+		{"claude-fable-5", true},
+		{"claude-fable-5-1", true},
+		{"claude-fable-5-2", true},
+		{"claude-fable-5.2", true},
+		{"claude-mythos-5", true},
+		{"claude-5-opus", true},
+		{"claude-6-opus", true},
+		{"[kiro]claude-opus-5-5-thinking", true},
+		{"anthropic/claude-fable-5-2", true},
+		// GPT 6+ (must score full K-line vision accuracy, weight 15)
+		{"gpt-6", true},
+		{"gpt-6-sol", true},
+		{"gpt-6-astra", true},
+		{"gpt-6.1-sol", true},
+		{"gpt-6.2-astra", true},
+		{"gpt-6.3-astra", true},
+		{"gpt-6-3-astra", true},
+		{"gpt-7", true},
+		{"chatgpt-6", true},
+		{"codex-6", true},
+		{"openai/gpt-6.3-astra", true},
+		{"[ent-0.1]gpt-6.1-sol", true},
+		// Legacy Claude 3/4, GPT 4/5/o-series, and other families stay connectivity-only
+		{"claude-opus-4-8", false},
+		{"claude-opus-4-7", false},
+		{"claude-opus-4-6", false},
+		{"claude-opus-4-5-20251101", false},
+		{"claude-sonnet-4-6", false},
+		{"claude-haiku-4-5-20251001", false},
+		{"claude-3-7-sonnet", false},
+		{"claude-3-5-sonnet", false},
+		{"claude-mythos-preview", false},
+		{"claude-mythos-20260101", false},
+		{"gpt-5.6-terra", false},
+		{"gpt-5.6-sol", false},
+		{"gpt-5.5", false},
+		{"gpt-5.4", false},
+		{"gpt-5", false},
+		{"gpt-4.5", false},
+		{"gpt-4o", false},
+		{"o1-preview", false},
+		{"o3-mini", false},
+		{"o4-mini", false},
+		{"codex-mini", false},
+		{"codex-5.3", false},
+		{"gemini-4-neon", false},
+		{"deepseek-v4.1-flash-1214", false},
+		{"kimi-k3", false},
+		{"qwen4-max", false},
+	}
+	for _, tc := range cases {
+		if got := RequiresVisionAccuracy(tc.model); got != tc.want {
+			t.Errorf("RequiresVisionAccuracy(%q) = %v, want %v", tc.model, got, tc.want)
+		}
 	}
 }

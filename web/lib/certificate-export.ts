@@ -3,9 +3,12 @@
 // Canvas rendering executes in browsers at 2x HiDPI with crisp vector seals and ISO-18004 QR codes.
 
 import type { DetectVerdict } from "@/lib/api";
+import { translateError } from "@/lib/error-i18n";
 import { drawQRToCanvas } from "@/lib/qr";
 import {
   channelChips,
+  detectVisionHiddenCheat,
+  detectVisionOCRInjection,
   effectiveClaudeDeepChecks,
   effectiveInjection,
   FingerprintState,
@@ -15,6 +18,7 @@ import {
   thinkingHasFreshSignature,
   thinkingHasStaleSignature,
   VerdictLevel,
+  hasDecisiveAntiCheat,
 } from "@/lib/report-view";
 
 export interface GPTOfficialCheck {
@@ -30,10 +34,12 @@ export interface GPTOfficialCheck {
 export interface GPTOfficialVerdict {
   model?: string;
   status: "official" | "suspicious" | "unofficial" | "unknown" | string;
+  channel_mode?: "official_api" | "official_codex" | "unknown" | string;
   service_tier?: string;
   softland_detected?: boolean;
   hard_passed: number;
   hard_total: number;
+  legacy_total_score?: number;
   checks?: GPTOfficialCheck[];
   summary?: string;
   reason?: string;
@@ -71,6 +77,7 @@ export interface CertificateInput {
   cert?: CertificateCertMeta | null;
   siteAlias?: string;
   theme?: "light" | "dark";
+  accent?: string;
   lang?: string;
   tr?: (s: string, vars?: Record<string, string | number>) => string;
 }
@@ -270,13 +277,17 @@ function resolveSummary(input: CertificateInput): ResolvedSummary {
   const effInj = effectiveInjection(v.injection);
   const total = v.total;
   const presented = total
-    ? presentedTotal(total.score, total.parts, input.fp, v.anticheat, effInj)
+    ? presentedTotal(total.score, total.parts, input.fp, v.anticheat, effInj, {
+        model: input.model,
+        vision: v.vision,
+        mode: total.mode,
+      })
     : { score: 0, parts: [] };
   const score = total ? Math.max(0, Math.min(total.max || 100, Math.round(presented.score))) : 0;
   const max = total?.max || 100;
   const isChannelMode = total?.mode === "channel";
 
-  const baseVerdict = reportVerdict(v, input.fp);
+  const baseVerdict = reportVerdict(v, input.fp, input.model);
   const findings: { tone: "bad" | "warn" | "note"; text: string }[] = [];
 
   if (baseVerdict) {
@@ -320,9 +331,11 @@ function resolveSummary(input: CertificateInput): ResolvedSummary {
   }
 
   const cheated = Boolean(
-    (v.anticheat?.detected && (v.anticheat.signals?.length ?? 0) > 0) ||
+    hasDecisiveAntiCheat(v.anticheat) ||
       v.thinking?.sig_forged ||
-      v.thinking?.replay_confessed,
+      v.thinking?.replay_confessed ||
+      detectVisionOCRInjection(v.vision) ||
+      detectVisionHiddenCheat(v.vision),
   );
 
   let level: VerdictLevel = baseVerdict?.level ?? (cheated ? "fake" : total ? "ok" : "unknown");
@@ -406,7 +419,11 @@ export function extractCertificateSections(input: CertificateInput): Certificate
   const effInj = effectiveInjection(v.injection);
   const isChannelMode = v.total?.mode === "channel";
   const presented = v.total
-    ? presentedTotal(v.total.score, v.total.parts, input.fp, v.anticheat, effInj)
+    ? presentedTotal(v.total.score, v.total.parts, input.fp, v.anticheat, effInj, {
+        model: input.model,
+        vision: v.vision,
+        mode: v.total.mode,
+      })
     : { score: 0, parts: [] };
   const partMap = new Map(presented.parts.map((p) => [p.key, p] as const));
 
@@ -666,8 +683,15 @@ export function extractCertificateSections(input: CertificateInput): Certificate
         headline = tr("疑似改写 · {r}", { r: hardLabel });
       }
       const bits: string[] = [];
+      const modeLabel =
+        g.channel_mode === "official_codex"
+          ? tr("Codex OAuth / 官方网关")
+          : g.channel_mode === "official_api"
+            ? tr("OpenAI 1P 直连")
+            : "";
+      if (modeLabel) bits.push(modeLabel);
       if (g.service_tier) bits.push(`service_tier=${g.service_tier}`);
-      if (g.summary || g.reason) bits.push(g.summary || g.reason || "");
+      if (g.summary || g.reason) bits.push(translateError(g.summary || g.reason || "", tr));
       else if (g.checks && g.checks.length > 0) {
         const passed = g.checks.filter((c) => !c.skipped && c.pass).length;
         const answered = g.checks.filter((c) => !c.skipped).length;
@@ -1178,6 +1202,18 @@ export function extractCertificateSections(input: CertificateInput): Certificate
         detail: clipText(k.error, 72),
         scoreLabel,
       });
+    } else if (k.status === "refused") {
+      items.push({
+        key: "knowledge",
+        title: tr("知识截止日期"),
+        status: "skip",
+        headline: tr("知识问答被拒（不计分）"),
+        detail: clipText(
+          tr("模型或通道策略拒绝了知识截止问答（常见于编程专用或严格风控模型，属正常行为，不计分）。"),
+          76,
+        ),
+        scoreLabel,
+      });
     } else {
       const cutoff = k.label || k.cutoff || tr("未判定");
       const status: CertificateSectionItem["status"] = k.web_suspect
@@ -1261,6 +1297,43 @@ interface ThemePalette {
   >;
 }
 
+type CertificateAccentId =
+  | "mono"
+  | "cobalt"
+  | "mint"
+  | "orange"
+  | "brass"
+  | "fjord"
+  | "rosewood"
+  | "indigo";
+
+const CERTIFICATE_ACCENT_HEX: Record<CertificateAccentId, { light: string; dark: string }> = {
+  mono: { light: "#3F4450", dark: "#C8CDD8" },
+  cobalt: { light: "#1C54B8", dark: "#76ABFF" },
+  mint: { light: "#0E6E64", dark: "#5ECBB9" },
+  orange: { light: "#A63D16", dark: "#EF9464" },
+  brass: { light: "#7C530E", dark: "#DEB862" },
+  fjord: { light: "#0F6482", dark: "#66C2E0" },
+  rosewood: { light: "#9E2954", dark: "#EB88AB" },
+  indigo: { light: "#384699", dark: "#91A2F0" },
+};
+
+export function normalizeCertificateAccent(accent?: string): CertificateAccentId {
+  const key = (accent || "").trim().toLowerCase();
+  if (key in CERTIFICATE_ACCENT_HEX) {
+    return key as CertificateAccentId;
+  }
+  return "brass";
+}
+
+function hexToRgba(hex: string, alpha: number): string {
+  const clean = hex.replace(/^#/, "");
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
 const LIGHT_THEME: ThemePalette = {
   paper: "#FAF8F3",
   paperTop: "#FCFBF7",
@@ -1269,19 +1342,19 @@ const LIGHT_THEME: ThemePalette = {
   cardAlt: "#F4EFE3",
   cardBorder: "#E5DCC8",
   ink: "#14171C",
-  inkSub: "#454D5A",
-  inkMuted: "#737A87",
-  accent: "#8C6D3F",
-  accentLine: "#CDBB98",
-  accentSoft: "rgba(140, 109, 63, 0.11)",
-  watermark: "rgba(140, 109, 63, 0.045)",
+  inkSub: "#414855",
+  inkMuted: "#596170",
+  accent: "#7C530E",
+  accentLine: "rgba(124, 83, 14, 0.36)",
+  accentSoft: "rgba(124, 83, 14, 0.09)",
+  watermark: "rgba(124, 83, 14, 0.045)",
   gaugeTrack: "#E9E2D2",
   status: {
     pass: { fg: "#147A4E", bg: "#EBF7F1", border: "#B7E2CE", bar: "#178958" },
-    warn: { fg: "#B2640A", bg: "#FDF4E6", border: "#EDD1A0", bar: "#D47B14" },
+    warn: { fg: "#945005", bg: "#FDF4E6", border: "#EDD1A0", bar: "#D47B14" },
     fail: { fg: "#B82824", bg: "#FCECEC", border: "#EBB8B6", bar: "#CC312D" },
     info: { fg: "#235587", bg: "#ECF3FA", border: "#BDD4EB", bar: "#2E6AA5" },
-    skip: { fg: "#6B7280", bg: "#F2F3F5", border: "#D9DDE3", bar: "#9CA3AF" },
+    skip: { fg: "#555C69", bg: "#F2F3F5", border: "#D9DDE3", bar: "#9CA3AF" },
   },
 };
 
@@ -1294,11 +1367,11 @@ const DARK_THEME: ThemePalette = {
   cardBorder: "#2A3240",
   ink: "#F2F4F8",
   inkSub: "#B8C1D0",
-  inkMuted: "#818C9E",
-  accent: "#C8A86B",
-  accentLine: "rgba(200, 168, 107, 0.36)",
-  accentSoft: "rgba(200, 168, 107, 0.13)",
-  watermark: "rgba(200, 168, 107, 0.045)",
+  inkMuted: "#8D98AA",
+  accent: "#DEB862",
+  accentLine: "rgba(222, 184, 98, 0.36)",
+  accentSoft: "rgba(222, 184, 98, 0.13)",
+  watermark: "rgba(222, 184, 98, 0.045)",
   gaugeTrack: "#242B37",
   status: {
     pass: { fg: "#34D399", bg: "rgba(52, 211, 153, 0.12)", border: "rgba(52, 211, 153, 0.32)", bar: "#34D399" },
@@ -1308,6 +1381,22 @@ const DARK_THEME: ThemePalette = {
     skip: { fg: "#94A3B8", bg: "rgba(148, 163, 184, 0.10)", border: "rgba(148, 163, 184, 0.24)", bar: "#64748B" },
   },
 };
+
+export function resolveCertificatePalette(theme?: "light" | "dark", accent?: string): ThemePalette {
+  const isDark = theme === "dark";
+  const base = isDark ? DARK_THEME : LIGHT_THEME;
+  const accentId = normalizeCertificateAccent(accent);
+  const accentHex = isDark
+    ? CERTIFICATE_ACCENT_HEX[accentId].dark
+    : CERTIFICATE_ACCENT_HEX[accentId].light;
+  return {
+    ...base,
+    accent: accentHex,
+    accentLine: hexToRgba(accentHex, 0.36),
+    accentSoft: hexToRgba(accentHex, isDark ? 0.13 : 0.09),
+    watermark: hexToRgba(accentHex, 0.045),
+  };
+}
 
 const FONT_SANS =
   '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
@@ -1714,7 +1803,7 @@ export function renderCertificateCanvas(input: CertificateInput): HTMLCanvasElem
     throw new Error("renderCertificateCanvas requires a browser DOM environment");
   }
   const tr = getTr(input);
-  const pal = input.theme === "dark" ? DARK_THEME : LIGHT_THEME;
+  const pal = resolveCertificatePalette(input.theme, input.accent);
   const cert = resolveCertMeta(input);
   const summary = resolveSummary(input);
   const sections = extractCertificateSections(input);

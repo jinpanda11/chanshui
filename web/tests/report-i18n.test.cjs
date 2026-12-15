@@ -8,6 +8,7 @@ const M3_FILES = [
   "app/history/page.tsx",
   "components/ScoreHero.tsx",
   "components/ResultCards.tsx",
+  "components/PelicanDeck.tsx",
   "components/ProbeTimeline.tsx",
   "components/ConversationPanel.tsx",
   "components/ReportShare.tsx",
@@ -84,6 +85,8 @@ test("all M3 files have 0 missing i18n keys and 0 hardcoded zh-CN locale calls",
     "模型指纹",
     "思维链",
     "识图能力",
+    "鹈鹕画图",
+    "鹈鹕骑车画图",
     "工具调用",
   ];
 
@@ -213,6 +216,32 @@ test("backend static and template report strings translate across all non-zh loc
     "numeric-1 与 numeric-3 由 3 个相同切片块旋转覆盖 92.0%（唯一集 Jaccard=1.000），属于静态样本数组切块旋转重排回放。",
     "检出 隐藏流式拦截、输出通道标签泄漏",
     "原始签名可续轮，篡改签名返回 HTTP 502（未按规范 400 拒签）。",
+    "核心协议校验 3/3 全部通过（Codex OAuth / 官方网关适配）（service_tier=default），符合 OpenAI Responses 官方协议特征。",
+    "核心协议校验 3/3 全部通过（OpenAI 1P API 直连），符合 OpenAI Responses 官方协议特征。",
+    "检测到非法结构请求返回 HTTP 200 软着陆/静默放行，核心协议校验通过 1/3，判定为非官方渠道。",
+    "SSE 协议完整（response.completed，id=resp_01，in=5071，out=40，items=msg_，seq=5，含 Codex 默认指令，x-codex-turn-state）",
+    "HTTP 400 严格拒绝非法 input content part (type=invalid_part_probe)（invalid_request_error）",
+    "SSE 流式错误事件严格拒绝非法协议枚举 (text.format.type / include)（invalid_value）",
+    "非法 input content part (type=invalid_part_probe)返回 HTTP 200 静默放行，未校验协议结构",
+    "HTTP 400 原样透传并拒收越界采样参数（1P API 直连特征：temperature out of range）",
+    "越界采样参数（temperature=99, top_p=5）已被网关剥离并返回 HTTP 200（常见于 Codex OAuth / 推理模型适配，参考项不扣分）",
+    "越界采样参数（temperature=99, top_p=5）已被网关剥离并返回 HTTP 200（常见于 Codex OAuth / 推理模型适配，已按新口径转为参考项不扣分）",
+    "非法 reasoning.effort 经网关归一化并返回 HTTP 200（常见于 Codex OAuth / 跨模型网关适配，已按新口径转为参考项不扣分）",
+    "返回原生 reasoning 推理块（rs_，未回显 encrypted_content）",
+    "未返回 reasoning.encrypted_content、reasoning 块且 reasoning_tokens=0（佐证项，不影响主判定）",
+    "numeric-1 与历史报告 aaaaaaaa（claude-opus-5）前缀 100% 吻合（连续 180 个整数，含 150 个不同值），命中跨报告静态回放池。",
+    "numeric-2 与历史报告 aaaaaaaa（claude-opus-5）存在连续 160 个完全相同整数（含 130 个不同值），命中跨报告静态回放池。",
+    "2 次带动态锚点规则的 1..355 挑战均返回 ≥150 个整数但完全忽略动态标记（numeric-trap-1(锚点KMVQ/190个数)、numeric-trap-2(锚点XZRP/205个数)），确认为静态题库回放或请求劫持。",
+    "常规 1..355 采样匹配声称型号，但 2 次带动态锚点规则的 1..355 挑战归因指向 DeepSeek-V4-Flash（置信度 99.4%），疑似常规指纹被回放或定向路由。",
+    "鹈鹕画图在异常耗时/零 Token 条件下（2400 字节/120ms）忽略动态 K 线总和或命中克隆模板，确认为本地预置静态回放。",
+    "画面未检出上轮 K 线收盘价总和（预期 1864），疑似针对「鹈鹕骑车」触发预置回放或无状态 JEV 路由。",
+    "画面未检出本次动态编号（4829），疑似预置静态鹈鹕模板回放。",
+    "检出目标数值仅以文字说明/画外标题呈现，未按要求自然融入车牌或车篮等画面物件。",
+    "上轮 K 线识图答出 1800，本轮画图却写入正确总和 1864，存在跨轮切换更强模型的迹象。",
+    "与历史报告 11111111 的 SVG 结构骨架相似度达 98.4%，疑似静态模板或缓存复用。",
+    "2400 字节动画 HTML 在 120ms 内返回，明显低于大模型正常流式生成耗时。",
+    "生成完整动画 HTML 但上游上报 output_tokens=0，疑似本地预置回放。",
+    "检测到模型输出含外部 URL 资源，已按安全策略自动剥离。",
   ];
   for (const lang of ["en", "zh-Hant", "ja", "ko", "ru"]) {
     const tr = (src, vars) => translate(lang, src, vars);
@@ -602,6 +631,42 @@ test("GPT official error-i18n templates translate cleanly across all non-zh loca
       assert.ok(out && out !== s, `Expected ${lang} translation for "${s}"`);
       if (lang === "en" || lang === "ko" || lang === "ru") {
         assert.doesNotMatch(out, /[\u4e00-\u9fff]/, `Leaked CJK in ${lang}: ${out}`);
+      }
+    }
+    const baseOut = tr("实测知识上界早于该型号常见基线（预期 ≥ {date}），疑似降代或套壳旧模型", { date: "2025-10-04" });
+    assert.ok(baseOut && !baseOut.includes("{date}") && baseOut.includes("2025-10-04"), `Bad baseline translation in ${lang}: ${baseOut}`);
+    const liveTrapOut = tr("命中昨日（{date}）BTC/ETH 实时日线四价（误差 ≤1.5%），疑似偷偷联网", { date: "2026-12-12" });
+    assert.ok(liveTrapOut && !liveTrapOut.includes("{date}") && liveTrapOut.includes("2026-12-12"), `Bad live trap translation in ${lang}: ${liveTrapOut}`);
+    const baitLabel = tr("昨日 BTC/ETH 日线四价诱饵");
+    assert.ok(baitLabel && baitLabel !== "昨日 BTC/ETH 日线四价诱饵", `Missing bait label in ${lang}`);
+    const refusedLabel = tr("知识问答被拒（不计分）");
+    assert.ok(refusedLabel && refusedLabel !== "知识问答被拒（不计分）", `Missing refused label in ${lang}`);
+    const refusedReason = tr("模型或通道策略拒绝了知识截止问答（常见于编程专用或严格风控模型，属正常行为，不计分）。");
+    assert.ok(refusedReason && refusedReason !== "模型或通道策略拒绝了知识截止问答（常见于编程专用或严格风控模型，属正常行为，不计分）。", `Missing refused reason in ${lang}`);
+    const refusedMark = tr("拒答");
+    if (lang !== "zh-Hant") {
+      assert.ok(refusedMark && refusedMark !== "拒答", `Missing refused mark in ${lang}`);
+    }
+    if (lang === "en" || lang === "ko" || lang === "ru") {
+      assert.doesNotMatch(baseOut, /[\u4e00-\u9fff]/, `Leaked CJK in knowledge baseline (${lang}): ${baseOut}`);
+      assert.doesNotMatch(liveTrapOut, /[\u4e00-\u9fff]/, `Leaked CJK in live trap (${lang}): ${liveTrapOut}`);
+      assert.doesNotMatch(baitLabel, /[\u4e00-\u9fff]/, `Leaked CJK in bait label (${lang}): ${baitLabel}`);
+      assert.doesNotMatch(refusedLabel, /[\u4e00-\u9fff]/, `Leaked CJK in refused label (${lang}): ${refusedLabel}`);
+      assert.doesNotMatch(refusedReason, /[\u4e00-\u9fff]/, `Leaked CJK in refused reason (${lang}): ${refusedReason}`);
+      assert.doesNotMatch(refusedMark, /[\u4e00-\u9fff]/, `Leaked CJK in refused mark (${lang}): ${refusedMark}`);
+    }
+    for (const uiKey of [
+      "点击跳转至对应证据卡片",
+      "按模型名筛选",
+      "按模型名或站点备注筛选…",
+      "清除筛选",
+      "没有匹配的检测记录",
+      "当前已加载列表内未找到包含该关键词的模型",
+    ]) {
+      const uiOut = tr(uiKey);
+      assert.ok(uiOut && uiOut !== uiKey, `Missing ${lang} translation for "${uiKey}"`);
+      if (lang === "en" || lang === "ko" || lang === "ru") {
+        assert.doesNotMatch(uiOut, /[\u4e00-\u9fff]/, `Leaked CJK in ${lang} for "${uiKey}": ${uiOut}`);
       }
     }
   }

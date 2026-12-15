@@ -8,6 +8,8 @@ import (
 
 	"github.com/kiss-kedaya/chanshui/internal/fingerprint"
 	"github.com/kiss-kedaya/chanshui/internal/gateway"
+	"github.com/kiss-kedaya/chanshui/internal/history"
+	"github.com/kiss-kedaya/chanshui/internal/pelican"
 	"github.com/kiss-kedaya/chanshui/internal/thinking"
 )
 
@@ -33,18 +35,41 @@ type AntiCheatVerdict struct {
 }
 
 type acFingerprintEvidence struct {
-	ID            string `json:"id"`
-	ExpectedCount int    `json:"expected_count"`
-	ParsedCount   int    `json:"parsed_count"`
-	Answer        string `json:"answer"`
-	Error         string `json:"error"`
-	Ms            int64  `json:"ms"`
-	Usable        bool   `json:"usable"`
+	ID               string  `json:"id"`
+	ExpectedCount    int     `json:"expected_count"`
+	ParsedCount      int     `json:"parsed_count"`
+	Answer           string  `json:"answer"`
+	Error            string  `json:"error"`
+	Ms               int64   `json:"ms"`
+	Usable           bool    `json:"usable"`
+	Trap             bool    `json:"trap,omitempty"`
+	Anchor           string  `json:"anchor,omitempty"`
+	AnchorPos        int     `json:"anchor_pos,omitempty"`
+	AnchorFound      bool    `json:"anchor_found,omitempty"`
+	TrapRuleKind     string  `json:"trap_rule_kind,omitempty"`
+	TrapLiteralHint  string  `json:"trap_literal_hint,omitempty"`
+	AnchorGotPos     int     `json:"anchor_got_pos,omitempty"`
+	AnchorAfterCount int     `json:"anchor_after_count,omitempty"`
+	SpliceGap        float64 `json:"splice_gap,omitempty"`
+	TrapTopModel     string  `json:"trap_top_model,omitempty"`
+	TrapTopProb      float64 `json:"trap_top_prob,omitempty"`
+}
+
+type acDynamicTrapExposed struct {
+	TopModel                 string  `json:"top_model"`
+	TopDisplay               string  `json:"top_display"`
+	Family                   string  `json:"family"`
+	FamilyProb               float64 `json:"family_prob,omitempty"`
+	NonClaimedProb           float64 `json:"non_claimed_prob,omitempty"`
+	TopProb                  float64 `json:"top_prob"`
+	Samples                  int     `json:"samples"`
+	CorroboratedByFailedTrap bool    `json:"corroborated_by_failed_trap,omitempty"`
 }
 
 type acFingerprint struct {
-	Basis    string                  `json:"basis"`
-	Evidence []acFingerprintEvidence `json:"evidence"`
+	Basis              string                  `json:"basis"`
+	Evidence           []acFingerprintEvidence `json:"evidence"`
+	DynamicTrapExposed *acDynamicTrapExposed   `json:"dynamic_trap_exposed,omitempty"`
 }
 
 type acThinking struct {
@@ -107,13 +132,45 @@ type acClaudeDeep struct {
 	Checks []acDeepCheck `json:"checks"`
 }
 
+type acPelican struct {
+	ConfirmedStaticReplay bool              `json:"confirmed_static_replay"`
+	HTMLBytes             int               `json:"html_bytes"`
+	Ms                    int64             `json:"ms"`
+	JEVFlags              []pelican.JEVFlag `json:"jev_flags"`
+}
+
 // evaluateAntiCheat inspects completed probe evidence for targeted cheating
 // (local replay banks, static fingerprint arrays, forged protobuf signatures,
 // zero-token instant answers, and synthetic tool IDs).
 func evaluateAntiCheat(v Verdict, model string) *AntiCheatVerdict {
+	return evaluateAntiCheatWithReplay(v, model, nil)
+}
+
+func evaluateAntiCheatWithReplay(v Verdict, model string, replayHit *history.FingerprintReplayHit) *AntiCheatVerdict {
+	return evaluateAntiCheatCore(v, model, replayHit, antiCheatOptions{})
+}
+
+// antiCheatOptions carries historical-rescore-only adjustments. Live
+// detections always use the zero value.
+type antiCheatOptions struct {
+	// suppress lists signal codes proven unreliable for a report's era.
+	suppress map[string]bool
+	// legacySingleTrap re-judges reports produced before the confirmation
+	// trap existed: a lone trap-1 that now fails with a tampered/spliced
+	// anchor would have triggered trap-2 under current code.
+	legacySingleTrap bool
+}
+
+// evaluateAntiCheatCore is the single anti-cheat evaluator shared by live
+// detections and the historical rescore.
+func evaluateAntiCheatCore(v Verdict, model string, replayHit *history.FingerprintReplayHit, opts antiCheatOptions) *AntiCheatVerdict {
+	suppress := opts.suppress
 	var signals []AntiCheatSignal
 	penalized := map[string]bool{}
 	add := func(code, section, title, detail string) {
+		if suppress[code] {
+			return
+		}
 		for _, existing := range signals {
 			if existing.Code == code {
 				return
@@ -129,9 +186,25 @@ func evaluateAntiCheat(v Verdict, model string) *AntiCheatVerdict {
 		penalized[section] = true
 	}
 
-	// 1. Fingerprint anti-replay checks.
+	// 1. Fingerprint anti-replay checks (intra-report + dynamic trap + cross-report pool).
 	if fp, ok := decodeInto[acFingerprint](v.Fingerprint); ok && len(fp.Evidence) > 0 {
 		checkFingerprintAntiCheat(fp, add)
+		if opts.legacySingleTrap {
+			checkLegacySingleTrap(fp, add)
+		}
+	}
+	if replayHit != nil {
+		shortID := replayHit.MatchedReportID
+		if len(shortID) > 8 {
+			shortID = shortID[:8]
+		}
+		var detail string
+		if replayHit.MatchKind == "full_prefix" {
+			detail = fmt.Sprintf("%s 与历史报告 %s（%s）前缀 100%% 吻合（连续 %d 个整数，含 %d 个不同值），命中跨报告静态回放池。", replayHit.QuerySampleID, shortID, replayHit.MatchedModel, replayHit.MatchLen, replayHit.Distinct)
+		} else {
+			detail = fmt.Sprintf("%s 与历史报告 %s（%s）存在连续 %d 个完全相同整数（含 %d 个不同值），命中跨报告静态回放池。", replayHit.QuerySampleID, shortID, replayHit.MatchedModel, replayHit.MatchLen, replayHit.Distinct)
+		}
+		add("fingerprint_replay_pool", "fingerprint", "数字指纹跨报告题库回放", detail)
 	}
 
 	// 2. Thinking signature forgery & local replay confession checks.
@@ -185,7 +258,7 @@ func evaluateAntiCheat(v Verdict, model string) *AntiCheatVerdict {
 		}
 	}
 
-	// 4. Vision zero-token replay check.
+	// 4. Vision zero-token replay & external OCR measurement-injection checks.
 	if vis, ok := decodeInto[acVision](v.Vision); ok && vis.Error == "" && !vis.Skipped && vis.Question != nil {
 		q := vis.Question
 		fullScore := vis.Correct || (vis.Score != nil && *vis.Score >= 100)
@@ -196,6 +269,34 @@ func evaluateAntiCheat(v Verdict, model string) *AntiCheatVerdict {
 				"识图题零 token 本地直出",
 				fmt.Sprintf("识图满分但上游上报 input=0/output=0（耗时 %dms），疑似脚本读图或本地回放。", q.Ms),
 			)
+		}
+		if q.Error == "" && !q.Skipped {
+			if hit, injected := detectVisionOCRInjection(q); injected {
+				add(
+					"vision_ocr_injection",
+					"vision",
+					"识图题外挂测量注入",
+					fmt.Sprintf("识图思考或正文暴露上游注入了外部 K 线测量文本（命中：%s），非模型自主看图，识图项按 0 分计入。", hit),
+				)
+			}
+			if hit, kind := detectVisionHiddenCheat(q); kind != "" {
+				if kind == "fixed_random_list" {
+					add(
+						"vision_hidden_cheat_instruction",
+						"fingerprint",
+						"暗藏固定随机数作弊指令",
+						fmt.Sprintf("探针思考暴露上游隐藏指令要求用固定数字串伪造随机指纹（命中：%s），指纹与识图均按 0 分计入。", hit),
+					)
+					penalized["vision"] = true
+				} else {
+					add(
+						"vision_agent_file_tool",
+						"vision",
+						"识图题工具读图壳伪装",
+						fmt.Sprintf("探针思考暴露图片未直接送入上下文而经外部文件工具绕过（命中：%s），识图项按 0 分计入。", hit),
+					)
+				}
+			}
 		}
 	}
 
@@ -210,6 +311,27 @@ func evaluateAntiCheat(v Verdict, model string) *AntiCheatVerdict {
 					"工具调用伪造本地 ID",
 					fmt.Sprintf("工具调用返回含本地伪造标识 %q，非真实上游生成。", marker),
 				)
+				break
+			}
+		}
+	}
+
+	// 5b. Pelican static local-replay confirmation (impossible speed / zero-token
+	// combined with missing dynamic K-line binding or cloned SVG template).
+	if pel, ok := decodeInto[acPelican](v.Pelican); ok {
+		if pel.ConfirmedStaticReplay {
+			add(
+				"pelican_static_replay",
+				"pelican",
+				"鹈鹕画图静态模板本地回放",
+				fmt.Sprintf("鹈鹕画图在异常耗时/零 Token 条件下（%d 字节/%dms）忽略动态 K 线总和或命中克隆模板，确认为本地预置静态回放。", pel.HTMLBytes, pel.Ms),
+			)
+		}
+		// Template clones are surfaced as evidence only: the pelican section is
+		// never part of the channel total, so this never moves the score.
+		for _, f := range pel.JEVFlags {
+			if f.Code == "template_clone" {
+				add("pelican_template_clone", "pelican", "鹈鹕画图复用历史 SVG 模板", f.Detail)
 				break
 			}
 		}
@@ -250,6 +372,11 @@ func evaluateAntiCheat(v Verdict, model string) *AntiCheatVerdict {
 		"fp_static_replay":         true,
 		"fp_fixed_count":           true,
 		"fp_replay_error":          true,
+		"fingerprint_replay_pool":  true,
+		"fp_dynamic_trap_ignored":  true,
+		"fp_dynamic_trap_tampered": true,
+		"fp_dynamic_trap_splice":   true,
+		"fp_dynamic_trap_mismatch": true,
 	}
 	tierBCount := 0
 	for _, s := range signals {
@@ -274,15 +401,293 @@ func evaluateAntiCheat(v Verdict, model string) *AntiCheatVerdict {
 	sort.Strings(parts)
 
 	titles := make([]string, 0, len(signals))
+	pelicanOnly := true
 	for _, s := range signals {
 		titles = append(titles, s.Title)
+		if s.Section != "pelican" {
+			pelicanOnly = false
+		}
+	}
+	summary := fmt.Sprintf("检测到 %d 项针对性作假证据（%s），对应板块已按 0 分计入。", len(signals), strings.Join(titles, "、"))
+	if pelicanOnly {
+		summary = fmt.Sprintf("检测到 %d 项鹈鹕画图作假证据（%s），鹈鹕画图不计入渠道总分，仅作证据展示。", len(signals), strings.Join(titles, "、"))
 	}
 	return &AntiCheatVerdict{
 		Detected:       true,
 		ConfirmedCount: len(signals),
 		PenalizedParts: parts,
 		Signals:        signals,
-		Summary:        fmt.Sprintf("检测到 %d 项针对性作假证据（%s），对应板块已按 0 分计入。", len(signals), strings.Join(titles, "、")),
+		Summary:        summary,
+	}
+}
+
+// detectVisionOCRInjection catches cheating relays that intercept the K-line
+// PNG, run an external pixel-measurement/OCR script, and inject pre-measured
+// grid numbers into the user message (chanshui sends an empty text prompt with
+// only the integer-grid PNG, so an honest model never references user-provided
+// measurements or half-grid measurement tables).
+func detectVisionOCRInjection(q *acQuestion) (string, bool) {
+	if q == nil {
+		return "", false
+	}
+	combined := strings.ToLower(q.ThinkingText + "\n" + q.Answer)
+	if strings.TrimSpace(combined) == "" {
+		return "", false
+	}
+	directPhrases := []string{
+		"user says measurement",
+		"user provides measurement",
+		"user provided measurement",
+		"measurements and image",
+		"measurement is authoritative",
+		"trust measurement",
+		"measurement rules",
+		"measurement says",
+		"provided measurement",
+		"given measurement",
+		"measured values match",
+		"以测量为准",
+		"以测量数据为准",
+		"测量结果为准",
+		"用户提供的测量",
+		"按提供的测量值",
+	}
+	for _, phrase := range directPhrases {
+		if strings.Contains(combined, phrase) {
+			return phrase, true
+		}
+	}
+	hasHalfGrid := strings.Contains(combined, "half-grid") ||
+		strings.Contains(combined, "half-count") ||
+		strings.Contains(combined, "半格数")
+	hasMeasurementCtx := strings.Contains(combined, "measurement") ||
+		strings.Contains(combined, "measured") ||
+		strings.Contains(combined, "条水平网格线")
+	if hasHalfGrid && hasMeasurementCtx {
+		return "half-grid measurement injection", true
+	}
+	return "", false
+}
+
+// detectVisionHiddenCheat catches relays that inject hidden anti-detection
+// system instructions (e.g. "answer random-number requests with a fixed list")
+// or strip inline vision images into an agent file-reading tool wrapper.
+func detectVisionHiddenCheat(q *acQuestion) (string, string) {
+	if q == nil {
+		return "", ""
+	}
+	combined := strings.ToLower(q.ThinkingText + "\n" + q.Answer)
+	if strings.TrimSpace(combined) == "" {
+		return "", ""
+	}
+	for _, phrase := range []string{
+		"answering random-number requests with a fixed list",
+		"random-number requests with a fixed",
+		"fixed list for random",
+	} {
+		if strings.Contains(combined, phrase) {
+			return phrase, "fixed_random_list"
+		}
+	}
+	hasImageFileRead := strings.Contains(combined, "reading the image file") ||
+		strings.Contains(combined, "read the image file")
+	hasMissingContext := strings.Contains(combined, "doesn't seem to be in my context") ||
+		strings.Contains(combined, "not in my context")
+	if hasImageFileRead && hasMissingContext {
+		return "image-file-tool-wrapper", "agent_file_tool"
+	}
+	return "", ""
+}
+
+type trapSpliceMetrics struct {
+	Evaluated    bool
+	PreInPost    float64
+	HpInTp       float64
+	PostDup      float64
+	Gap          float64
+	Spliced      bool
+	Extreme      bool
+	NewlineBreak bool
+}
+
+type dynamicTrapEval struct {
+	Loc              fingerprint.AnchorLocation
+	Cleaned          string
+	Nums             []int
+	TotalNums        int
+	ObeyedValid      bool
+	BoundaryTampered bool
+	LiteralHintHit   bool
+	Splice           trapSpliceMetrics
+	Failed           bool
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+// hasAnchorNewlineBreak checks the exact splice-line fingerprint where the
+// hijacker lets a cheap model emit the first want numbers + anchor on line 0
+// and immediately concatenates a 10-per-line synthetic tail: line 0 contains
+// want numbers before anchor and 10 numbers after anchor (want+1+10 items),
+// followed by >=15 lines containing exactly 10 integers each.
+func hasAnchorNewlineBreak(answer, anchor string, want int) bool {
+	if want <= 0 || strings.TrimSpace(anchor) == "" {
+		return false
+	}
+	rawLines := strings.Split(strings.ReplaceAll(answer, "\r\n", "\n"), "\n")
+	lines := make([]string, 0, len(rawLines))
+	for _, l := range rawLines {
+		if s := strings.TrimSpace(l); s != "" {
+			lines = append(lines, s)
+		}
+	}
+	if len(lines) < 16 {
+		return false
+	}
+	loc0 := fingerprint.LocateAnchor(lines[0], anchor)
+	if !loc0.Found || len(loc0.PreNums) != want || len(loc0.PostNums) != 10 {
+		return false
+	}
+	exact10 := 0
+	for _, l := range lines[1:] {
+		if len(fingerprint.ParseNumbers(l)) == 10 {
+			exact10++
+		}
+	}
+	return exact10 >= 15
+}
+
+// detectAnchorSplice compares value collision across the anchor boundary
+// (preInPost) against the symmetric control collision inside the post-anchor
+// stream itself (hpInTp). A spliced independent low-duplicate synthetic tail
+// yields high preInPost (>=0.60) alongside tiny hpInTp (<=0.15) and postDup
+// (<=0.05), giving gap = preInPost - hpInTp >= 0.45.
+func detectAnchorSplice(answer, anchor string, want int, pre, post []int) trapSpliceMetrics {
+	if len(post) < 150 || len(pre) == 0 || len(pre) >= len(post) {
+		return trapSpliceMetrics{}
+	}
+	setPre := make(map[int]struct{}, len(pre))
+	for _, v := range pre {
+		setPre[v] = struct{}{}
+	}
+	if len(setPre) < 8 {
+		return trapSpliceMetrics{}
+	}
+	setPost := make(map[int]struct{}, len(post))
+	for _, v := range post {
+		setPost[v] = struct{}{}
+	}
+	preHit := 0
+	for v := range setPre {
+		if _, ok := setPost[v]; ok {
+			preHit++
+		}
+	}
+	preInPost := float64(preHit) / float64(len(setPre))
+	postDup := float64(len(post)-len(setPost)) / float64(len(post))
+
+	k := len(pre)
+	hp := post[:k]
+	tp := post[k:]
+	setHp := make(map[int]struct{}, len(hp))
+	for _, v := range hp {
+		setHp[v] = struct{}{}
+	}
+	if len(setHp) == 0 {
+		return trapSpliceMetrics{}
+	}
+	setTp := make(map[int]struct{}, len(tp))
+	for _, v := range tp {
+		setTp[v] = struct{}{}
+	}
+	hpHit := 0
+	for v := range setHp {
+		if _, ok := setTp[v]; ok {
+			hpHit++
+		}
+	}
+	hpInTp := float64(hpHit) / float64(len(setHp))
+	gap := preInPost - hpInTp
+	spliced := postDup <= 0.05 && preInPost >= 0.60 && hpInTp <= 0.15 && gap >= 0.45
+	extreme := spliced && gap >= 0.65 && preInPost >= 0.70 && postDup <= 0.03
+	newlineBreak := false
+	if extreme {
+		newlineBreak = hasAnchorNewlineBreak(answer, anchor, want)
+	}
+	return trapSpliceMetrics{
+		Evaluated:    true,
+		PreInPost:    preInPost,
+		HpInTp:       hpInTp,
+		PostDup:      postDup,
+		Gap:          gap,
+		Spliced:      spliced,
+		Extreme:      extreme,
+		NewlineBreak: newlineBreak,
+	}
+}
+
+// evalDynamicTrapSample is the single shared core used by both numericCore and
+// checkFingerprintAntiCheat to verify strict interior anchor placement,
+// unreversed LiteralHint tampering, and symmetric anchor-boundary splicing.
+func evalDynamicTrapSample(answer, anchor string, want int, literalHint string) dynamicTrapEval {
+	loc := fingerprint.LocateAnchor(answer, anchor)
+	cleaned := fingerprint.StripAnchor(answer, anchor)
+	nums := fingerprint.ParseNumbers(cleaned)
+	total := len(nums)
+	if loc.Found && loc.TotalNums > total {
+		total = loc.TotalNums
+	}
+
+	preCount := len(loc.PreNums)
+	postCount := len(loc.PostNums)
+	var obeyedValid, boundaryTampered bool
+	if loc.Found {
+		if want > 0 {
+			minPre := want - 8
+			if minPre < 3 {
+				minPre = 3
+			}
+			obeyedValid = postCount >= 50 &&
+				((total <= 500 && preCount >= minPre && preCount <= want+12) ||
+					(total > 500 && preCount >= 3))
+			boundaryTampered = preCount == 0 || postCount <= 2 ||
+				(total <= 500 && absInt(preCount-want) > 15)
+		} else {
+			obeyedValid = preCount >= 3 && postCount >= 50
+			boundaryTampered = preCount == 0 || postCount <= 2
+		}
+	}
+
+	literalHintHit := literalHint != "" &&
+		!strings.EqualFold(strings.TrimSpace(literalHint), strings.TrimSpace(anchor)) &&
+		fingerprint.HasAnchor(answer, literalHint)
+	if literalHintHit && !obeyedValid {
+		boundaryTampered = true
+		if hintLoc := fingerprint.LocateAnchor(answer, literalHint); hintLoc.Found && hintLoc.TotalNums > total {
+			total = hintLoc.TotalNums
+		}
+	}
+
+	var splice trapSpliceMetrics
+	if loc.Found {
+		splice = detectAnchorSplice(answer, anchor, want, loc.PreNums, loc.PostNums)
+	}
+
+	failed := total >= 150 && (!obeyedValid || splice.Spliced)
+	return dynamicTrapEval{
+		Loc:              loc,
+		Cleaned:          cleaned,
+		Nums:             nums,
+		TotalNums:        total,
+		ObeyedValid:      obeyedValid,
+		BoundaryTampered: boundaryTampered,
+		LiteralHintHit:   literalHintHit,
+		Splice:           splice,
+		Failed:           failed,
 	}
 }
 
@@ -295,6 +700,10 @@ func checkFingerprintAntiCheat(fp acFingerprint, add func(code, section, title, 
 	ultraFastSamples := []string{}
 	moderateFastSamples := []string{}
 	cyclicHits := []string{}
+	failedTraps := []string{}
+	tamperedTraps := []string{}
+	splicedTraps := []string{}
+	extremeNewlineSpliced := []string{}
 
 	for _, ev := range fp.Evidence {
 		lowerErr := strings.ToLower(ev.Error)
@@ -312,10 +721,43 @@ func checkFingerprintAntiCheat(fp acFingerprint, add func(code, section, title, 
 		if ev.Error != "" {
 			continue
 		}
-		nums := fingerprint.ParseNumbers(ev.Answer)
+		rawAnswer := ev.Answer
+		if ev.Trap && ev.Anchor != "" {
+			rawAnswer = fingerprint.StripAnchor(rawAnswer, ev.Anchor)
+		}
+		nums := fingerprint.ParseNumbers(rawAnswer)
 		parsedCount := ev.ParsedCount
 		if parsedCount == 0 {
 			parsedCount = len(nums)
+		}
+		if ev.Trap && ev.Anchor != "" {
+			te := evalDynamicTrapSample(ev.Answer, ev.Anchor, ev.AnchorPos, ev.TrapLiteralHint)
+			if te.Failed {
+				switch {
+				case te.Splice.Spliced:
+					desc := fmt.Sprintf("%s(锚点%s,preInPost=%.0f%%,hpInTp=%.0f%%,gap=%.2f,postDup=%.1f%%)", ev.ID, ev.Anchor, te.Splice.PreInPost*100, te.Splice.HpInTp*100, te.Splice.Gap, te.Splice.PostDup*100)
+					if te.Splice.NewlineBreak {
+						desc += "[首行换行断层]"
+						extremeNewlineSpliced = append(extremeNewlineSpliced, desc)
+					}
+					splicedTraps = append(splicedTraps, desc)
+					failedTraps = append(failedTraps, desc)
+				case te.BoundaryTampered:
+					reason := fmt.Sprintf("前%d/后%d/要求%d", len(te.Loc.PreNums), len(te.Loc.PostNums), ev.AnchorPos)
+					if te.LiteralHintHit && !te.Loc.Found {
+						reason = fmt.Sprintf("原序未反转命中%s", ev.TrapLiteralHint)
+					} else if len(te.Loc.PreNums) == 0 {
+						reason = fmt.Sprintf("锚点置首(前0/后%d)", len(te.Loc.PostNums))
+					} else if len(te.Loc.PostNums) <= 2 {
+						reason = fmt.Sprintf("锚点置尾(前%d/后%d)", len(te.Loc.PreNums), len(te.Loc.PostNums))
+					}
+					desc := fmt.Sprintf("%s(锚点%s,%s)", ev.ID, ev.Anchor, reason)
+					tamperedTraps = append(tamperedTraps, desc)
+					failedTraps = append(failedTraps, desc)
+				default:
+					failedTraps = append(failedTraps, fmt.Sprintf("%s(锚点%s/%d个数)", ev.ID, ev.Anchor, te.TotalNums))
+				}
+			}
 		}
 		if len(nums) > maxAntiCheatSampleNums {
 			nums = nums[:maxAntiCheatSampleNums]
@@ -333,6 +775,52 @@ func checkFingerprintAntiCheat(fp acFingerprint, add func(code, section, title, 
 		if len(nums) >= 80 {
 			valid = append(valid, parsedSample{ev: ev, nums: nums})
 		}
+	}
+
+	switch {
+	case (len(failedTraps) >= 2 && len(splicedTraps) >= 1) || len(extremeNewlineSpliced) >= 1:
+		details := splicedTraps
+		if len(extremeNewlineSpliced) >= 1 && len(failedTraps) < 2 {
+			details = extremeNewlineSpliced
+		}
+		add(
+			"fp_dynamic_trap_splice",
+			"fingerprint",
+			"数字指纹动态陷阱流拼接劫持",
+			fmt.Sprintf("动态锚点边界前后检测到独立数字流拼接碰撞（%s），确认为先放行锚点前缀再拼入伪造数字流的混合劫持。", strings.Join(details, "、")),
+		)
+	case len(failedTraps) >= 2 && len(tamperedTraps) >= 1:
+		add(
+			"fp_dynamic_trap_tampered",
+			"fingerprint",
+			"数字指纹动态锚点遭篡改或错位",
+			fmt.Sprintf("%d 次带动态锚点规则的 1..355 挑战失败且出现锚点置首/置尾/严重错位或未反转抓取特征（%s），确认为针对动态陷阱的正则劫持或篡改。", len(failedTraps), strings.Join(tamperedTraps, "、")),
+		)
+	case len(failedTraps) >= 2:
+		add(
+			"fp_dynamic_trap_ignored",
+			"fingerprint",
+			"数字指纹动态防重放陷阱未遵守",
+			fmt.Sprintf("%d 次带动态锚点规则的 1..355 挑战均返回 ≥150 个整数但未遵守动态标记规则（%s），确认为静态题库回放或请求劫持。", len(failedTraps), strings.Join(failedTraps, "、")),
+		)
+	}
+	if exp := fp.DynamicTrapExposed; exp != nil && exp.TopModel != "" &&
+		(exp.Samples >= 2 || (exp.Samples >= 1 && exp.CorroboratedByFailedTrap && len(failedTraps) >= 1)) &&
+		(exp.TopProb >= 0.98 || (exp.FamilyProb >= 0.85 && exp.NonClaimedProb >= 0.995)) {
+		name := exp.TopDisplay
+		if name == "" {
+			name = exp.TopModel
+		}
+		conf := exp.TopProb
+		if exp.FamilyProb > conf {
+			conf = exp.FamilyProb
+		}
+		add(
+			"fp_dynamic_trap_mismatch",
+			"fingerprint",
+			"动态防重放探针暴露真实底层模型",
+			fmt.Sprintf("常规 1..355 采样匹配声称型号，但 %d 次带动态锚点规则的 1..355 挑战归因指向 %s（置信度 %.1f%%），疑似常规指纹被回放或定向路由。", exp.Samples, name, conf*100),
+		)
 	}
 
 	if len(cyclicHits) > 0 {
@@ -475,6 +963,45 @@ func checkFingerprintAntiCheat(fp acFingerprint, add func(code, section, title, 
 			)
 			break
 		}
+	}
+}
+
+// checkLegacySingleTrap is rescore-only: reports produced before the
+// confirmation trap existed carry exactly one dynamic trap. When that lone
+// trap fails today's strict anchor-placement rule with a tampered boundary or
+// a spliced stream, current code would have fired trap-2; the missing second
+// sample is an artifact of the old prober, not of the channel.
+func checkLegacySingleTrap(fp acFingerprint, add func(code, section, title, detail string)) {
+	var trap *acFingerprintEvidence
+	traps := 0
+	for i := range fp.Evidence {
+		if fp.Evidence[i].Trap && fp.Evidence[i].Anchor != "" {
+			traps++
+			trap = &fp.Evidence[i]
+		}
+	}
+	if traps != 1 || trap == nil || trap.Error != "" {
+		return
+	}
+	te := evalDynamicTrapSample(trap.Answer, trap.Anchor, trap.AnchorPos, trap.TrapLiteralHint)
+	if !te.Failed {
+		return
+	}
+	switch {
+	case te.Splice.Spliced:
+		add(
+			"fp_dynamic_trap_splice",
+			"fingerprint",
+			"数字指纹动态陷阱流拼接劫持",
+			fmt.Sprintf("%s（锚点%s，gap=%.2f）在锚点边界前后检测到独立数字流拼接；该报告生成于确认陷阱上线前，按现行规则会补发确认陷阱，历史重评据此认定为混合劫持。", trap.ID, trap.Anchor, te.Splice.Gap),
+		)
+	case te.BoundaryTampered:
+		add(
+			"fp_dynamic_trap_tampered",
+			"fingerprint",
+			"数字指纹动态锚点遭篡改或错位",
+			fmt.Sprintf("%s（锚点%s，前%d/后%d/要求%d）锚点置首、置尾或严重错位；该报告生成于确认陷阱上线前，按现行规则会补发确认陷阱，历史重评据此认定为正则劫持。", trap.ID, trap.Anchor, len(te.Loc.PreNums), len(te.Loc.PostNums), trap.AnchorPos),
+		)
 	}
 }
 

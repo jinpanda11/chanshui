@@ -22,6 +22,7 @@ import {
   hasSavedKey,
 } from "@/lib/keyvault";
 import { startDetect, getBankStats, getModels, getSponsors, ask, BankStats, Metrics, Sponsor } from "@/lib/api";
+import { cleanApiKey, cleanBaseUrl, parseCurlSnippet } from "@/lib/input-clean";
 import { saveJobControl } from "@/lib/job-controls";
 import AuditHero from "@/components/AuditHero";
 import Hint from "@/components/Hint";
@@ -57,6 +58,7 @@ export default function DetectPage() {
   const [models, setModels] = useState<string[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [inputNotice, setInputNotice] = useState("");
   const [modelBusy, setModelBusy] = useState(false);
   const [modelStatus, setModelStatus] = useState<{
     tone: "loading" | "ok" | "warn" | "error";
@@ -70,6 +72,7 @@ export default function DetectPage() {
   const [claudeDeep, setClaudeDeep] = useState(false);
   const [deepSpotlight, setDeepSpotlight] = useState(false);
   const [forceCache, setForceCache] = useState(false);
+  const [pelicanOn, setPelicanOn] = useState(false);
   const [iqVisionOnly, setIqVisionOnly] = useState(false);
   const [prompt, setPrompt] = useState("");
   const [mode, setMode] = useState("summary");
@@ -82,6 +85,43 @@ export default function DetectPage() {
   const claudeDeepChipRef = useRef<HTMLDivElement | null>(null);
   const spotlightTimer = useRef<number | null>(null);
   const copyTimer = useRef<number | null>(null);
+  const noticeTimer = useRef<number | null>(null);
+
+  const flashInputNotice = (text: string) => {
+    setInputNotice(text);
+    if (noticeTimer.current) window.clearTimeout(noticeTimer.current);
+    noticeTimer.current = window.setTimeout(() => {
+      if (alive.current) setInputNotice("");
+    }, 3600);
+  };
+
+  const applyParsedCurl = (raw: string): boolean => {
+    const parsed = parseCurlSnippet(raw);
+    if (!parsed) return false;
+    const filled: string[] = [];
+    if (parsed.baseUrl) {
+      setBaseUrl(parsed.baseUrl);
+      filled.push(tr("接口地址"));
+    }
+    if (parsed.key) {
+      setKey(parsed.key);
+      filled.push("API Key");
+    }
+    if (parsed.model) {
+      setModel(parsed.model);
+      filled.push(tr("目标模型"));
+    }
+    if (parsed.protocol) {
+      setProtocol(parsed.protocol);
+      filled.push(tr("接口格式"));
+    }
+    setModels(null);
+    setModelStatus(null);
+    if (filled.length > 0) {
+      flashInputNotice(tr("已从 cURL 自动填入：{fields}", { fields: filled.join(" · ") }));
+    }
+    return true;
+  };
 
   useEffect(() => {
     alive.current = true;
@@ -117,6 +157,7 @@ export default function DetectPage() {
         setConversationOn(false);
         setClaudeDeep(false);
         setForceCache(false);
+        setPelicanOn(false);
       } else if (savedPreset === "deep") {
         setPreset("deep");
         setIqVisionOnly(false);
@@ -124,6 +165,7 @@ export default function DetectPage() {
         setConversationOn(true);
         setClaudeDeep(true);
         setForceCache(true);
+        setPelicanOn(p.pelican === true);
       } else if (savedPreset === "fast") {
         setPreset("fast");
         setIqVisionOnly(false);
@@ -131,6 +173,7 @@ export default function DetectPage() {
         setConversationOn(false);
         setClaudeDeep(false);
         setForceCache(false);
+        setPelicanOn(p.pelican === true);
       } else if (
         savedPreset === "standard" ||
         p.cache === true ||
@@ -146,8 +189,10 @@ export default function DetectPage() {
           setConversationOn(p.conversation);
           if (p.conversation) setCacheOn(false);
         }
+        setPelicanOn(p.pelican === true);
       } else {
         setPreset("fast");
+        setPelicanOn(p.pelican === true);
       }
       if (cleanedBaseUrl !== storedBaseUrl) {
         localStorage.setItem(
@@ -187,9 +232,19 @@ export default function DetectPage() {
 
     try {
       const qs = new URLSearchParams(window.location.search);
+      let mutated = false;
+      const prefillModel = (qs.get("model") || "").trim();
+      if (prefillModel) {
+        setModel(prefillModel);
+        qs.delete("model");
+        mutated = true;
+      }
       if (qs.get("try") === "claude-deep") {
         activateClaudeDeep();
         qs.delete("try");
+        mutated = true;
+      }
+      if (mutated) {
         const cleanUrl = window.location.pathname + (qs.toString() ? "?" + qs.toString() : "");
         window.history.replaceState(null, "", cleanUrl);
       }
@@ -202,6 +257,7 @@ export default function DetectPage() {
       window.removeEventListener("chanshui:activate-claude-deep", activateClaudeDeep);
       if (spotlightTimer.current) window.clearTimeout(spotlightTimer.current);
       if (copyTimer.current) window.clearTimeout(copyTimer.current);
+      if (noticeTimer.current) window.clearTimeout(noticeTimer.current);
     };
   }, []);
   useEffect(() => {
@@ -231,11 +287,13 @@ export default function DetectPage() {
   };
 
   const settings = () => {
+    const cleanUrl = cleanBaseUrl(baseUrl).value;
+    const cleanKey = cleanApiKey(key).value;
     const claude = modelFamily(model) === "claude";
     if (iqVisionOnly) {
       return {
-        base_url: baseUrl.trim(),
-        key: key.trim(),
+        base_url: cleanUrl,
+        key: cleanKey,
         model: model.trim(),
         protocol,
         concurrency,
@@ -247,8 +305,8 @@ export default function DetectPage() {
     }
     if (preset === "fast") {
       return {
-        base_url: baseUrl.trim(),
-        key: key.trim(),
+        base_url: cleanUrl,
+        key: cleanKey,
         model: model.trim(),
         protocol,
         preset: "fast" as const,
@@ -256,12 +314,13 @@ export default function DetectPage() {
         timeout,
         cache: false,
         conversation: false,
+        pelican: pelicanOn || undefined,
       };
     }
     if (preset === "deep") {
       return {
-        base_url: baseUrl.trim(),
-        key: key.trim(),
+        base_url: cleanUrl,
+        key: cleanKey,
         model: model.trim(),
         protocol,
         preset: "deep" as const,
@@ -271,11 +330,12 @@ export default function DetectPage() {
         conversation: true,
         claude_deep: claude ? true : undefined,
         force_cache: claude ? true : undefined,
+        pelican: pelicanOn || undefined,
       };
     }
     return {
-      base_url: baseUrl.trim(),
-      key: key.trim(),
+      base_url: cleanUrl,
+      key: cleanKey,
       model: model.trim(),
       protocol,
       preset: "standard" as const,
@@ -285,19 +345,24 @@ export default function DetectPage() {
       conversation: conversationOn,
       claude_deep: claude ? claudeDeep : undefined,
       force_cache: claude ? forceCache : undefined,
+      pelican: pelicanOn || undefined,
     };
   };
 
   // 首页只负责“新建检测”：提交成功后直接跳到报告页，结果、重跑都在 /history 处理。
   const run = async () => {
     setError("");
+    const cleanedUrl = cleanBaseUrl(baseUrl);
+    const cleanedKey = cleanApiKey(key);
+    if (cleanedUrl.changed) setBaseUrl(cleanedUrl.value);
+    if (cleanedKey.changed) setKey(cleanedKey.value);
     setBusy(true);
     try {
       try {
         localStorage.setItem(
           "chanshui-settings",
           JSON.stringify({
-            base_url: baseUrl.trim(),
+            base_url: cleanedUrl.value,
             model,
             protocol,
             preset,
@@ -305,6 +370,7 @@ export default function DetectPage() {
             conversation: iqVisionOnly ? false : conversationOn,
             claude_deep: iqVisionOnly ? false : claudeDeep,
             force_cache: iqVisionOnly ? false : forceCache,
+            pelican: iqVisionOnly ? false : pelicanOn,
             iq_vision_only: iqVisionOnly,
           }),
         );
@@ -312,7 +378,7 @@ export default function DetectPage() {
       // 默认仅留内存；只有用户显式勾选「记住密钥」时才以 AES-GCM 加密写入本机浏览器。
       if (rememberKey) {
         const saved = await saveKey(key);
-        if (alive.current) setHasPersistedKey(saved && Boolean(key.trim()));
+        if (alive.current) setHasPersistedKey(saved && Boolean(cleanedKey.value));
       } else {
         if (hasPersistedKey || hasSavedKey()) {
           await clearKey();
@@ -360,10 +426,14 @@ export default function DetectPage() {
     setModelBusy(true);
     setError("");
     setModelStatus({ tone: "loading", text: tr("正在刷新…") });
+    const cleanedUrl = cleanBaseUrl(baseUrl);
+    const cleanedKey = cleanApiKey(key);
+    if (cleanedUrl.changed) setBaseUrl(cleanedUrl.value);
+    if (cleanedKey.changed) setKey(cleanedKey.value);
     try {
       const d = await getModels({
-        base_url: baseUrl.trim(),
-        key: key.trim(),
+        base_url: cleanedUrl.value,
+        key: cleanedKey.value,
         protocol,
       });
       setModels(d.models);
@@ -432,8 +502,11 @@ export default function DetectPage() {
           conversationOn,
           isClaudeModel && claudeDeep,
           isClaudeModel && forceCache,
+          pelicanOn,
         ].filter(Boolean).length
-      : 0;
+      : pelicanOn
+        ? 1
+        : 0;
 
   const tokenEstimate = estimateAuditTokens({
     preset,
@@ -444,6 +517,7 @@ export default function DetectPage() {
     conversation: iqVisionOnly ? false : conversationOn,
     claudeDeep: !iqVisionOnly && activeClaude ? claudeDeep : false,
     forceCache: !iqVisionOnly && activeClaude ? forceCache : false,
+    pelican: iqVisionOnly ? false : pelicanOn,
   });
   const tokenEstimateText = formatTokenRange(
     tokenEstimate.minK,
@@ -464,7 +538,7 @@ export default function DetectPage() {
   });
 
   return (
-    <div className="page-shell">
+    <div className="page-shell home-page">
       <header className="page-top">
         <div className="eyebrow breadcrumb">
           <Icon name="scan" />
@@ -543,31 +617,13 @@ export default function DetectPage() {
             e.preventDefault();
             if (canRun) void run();
           }}
+          onKeyDown={(e) => {
+            if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && canRun) {
+              e.preventDefault();
+              void run();
+            }
+          }}
         >
-          <div className="field protocol-field">
-            <div className="label-row">
-              <label htmlFor="protocol">{tr("接口格式")}</label>
-              <Hint
-                label={tr("接口格式说明")}
-                text={tr("自适应按模型选择协议。Chat使用 /v1/chat/completions；Anthropic原生使用 /v1/messages；OpenAI原生使用 /v1/responses。手动选择不会自动换协议。")}
-              />
-            </div>
-            <Select
-              id="protocol"
-              value={protocol}
-              disabled={busy}
-              onChange={(e) => {
-                setProtocol(e.target.value as typeof protocol);
-                setModels(null);
-                setModelStatus(null);
-              }}
-            >
-              <option value="auto">{tr("自适应")}</option>
-              <option value="chat">{tr("Chat Completions · OpenAI 兼容")}</option>
-              <option value="anthropic">{tr("Anthropic 原生")}</option>
-              <option value="openai">{tr("OpenAI 原生")}</option>
-            </Select>
-          </div>
           <div className="connection-grid">
             <div className="field">
               <div className="label-row">
@@ -576,19 +632,54 @@ export default function DetectPage() {
               </div>
               <input
                 id="gateway"
-                placeholder={tr("网关地址")}
+                placeholder={tr("网关地址（支持直接粘贴 cURL）")}
                 value={baseUrl}
                 onChange={(e) => {
                   setBaseUrl(e.target.value);
                   setModels(null);
                   setModelStatus(null);
                 }}
+                onPaste={(e) => {
+                  const pasted = e.clipboardData?.getData("text") || "";
+                  if (!pasted) return;
+                  if (applyParsedCurl(pasted)) {
+                    e.preventDefault();
+                    return;
+                  }
+                  const cleaned = cleanBaseUrl(pasted);
+                  if (cleaned.changed && cleaned.value) {
+                    e.preventDefault();
+                    setBaseUrl(cleaned.value);
+                    if (cleaned.protocol && protocol === "auto") {
+                      setProtocol(cleaned.protocol);
+                    }
+                    setModels(null);
+                    setModelStatus(null);
+                    flashInputNotice(tr("已自动清理接口地址"));
+                  }
+                }}
+                onBlur={() => {
+                  if (!baseUrl.trim()) return;
+                  if (applyParsedCurl(baseUrl)) return;
+                  const cleaned = cleanBaseUrl(baseUrl);
+                  if (cleaned.changed) {
+                    setBaseUrl(cleaned.value);
+                    if (cleaned.protocol && protocol === "auto") {
+                      setProtocol(cleaned.protocol);
+                    }
+                    setModels(null);
+                    setModelStatus(null);
+                    flashInputNotice(tr("已自动清理接口地址"));
+                  }
+                }}
                 disabled={busy}
                 spellCheck={false}
               />
             </div>
             <div className="field">
-              <label htmlFor="api-key">API Key</label>
+              <div className="label-row">
+                <label htmlFor="api-key">API Key</label>
+              </div>
               <div className="input-action">
                 <input
                   id="api-key"
@@ -603,6 +694,33 @@ export default function DetectPage() {
                     setModels(null);
                     setModelStatus(null);
                   }}
+                  onPaste={(e) => {
+                    const pasted = e.clipboardData?.getData("text") || "";
+                    if (!pasted) return;
+                    if (applyParsedCurl(pasted)) {
+                      e.preventDefault();
+                      return;
+                    }
+                    const cleaned = cleanApiKey(pasted);
+                    if (cleaned.changed && cleaned.value) {
+                      e.preventDefault();
+                      setKey(cleaned.value);
+                      setModels(null);
+                      setModelStatus(null);
+                      flashInputNotice(tr("已自动清理 API Key 前缀与空白"));
+                    }
+                  }}
+                  onBlur={() => {
+                    if (!key) return;
+                    if (applyParsedCurl(key)) return;
+                    const cleaned = cleanApiKey(key);
+                    if (cleaned.changed) {
+                      setKey(cleaned.value);
+                      setModels(null);
+                      setModelStatus(null);
+                      flashInputNotice(tr("已自动清理 API Key 前缀与空白"));
+                    }
+                  }}
                   disabled={busy}
                   spellCheck={false}
                 />
@@ -615,90 +733,98 @@ export default function DetectPage() {
                   <Icon name={showKey ? "eyeOff" : "eye"} />
                 </button>
               </div>
-              <div className="key-storage-row">
-                <label className="key-remember-toggle">
-                  <input
-                    id="remember-key"
-                    type="checkbox"
-                    checked={rememberKey}
-                    disabled={busy}
-                    onChange={(e) => {
-                      const next = e.target.checked;
-                      setRememberKey(next);
-                      if (!next && (hasPersistedKey || hasSavedKey())) {
-                        setHasPersistedKey(false);
-                        void clearKey().then(() => setMemoryKey(key));
-                      }
-                    }}
-                  />
-                  <span>{tr("在本机浏览器加密记住密钥（AES-GCM）")}</span>
-                </label>
-                {hasPersistedKey && (
-                  <button
-                    type="button"
-                    className="key-forget"
-                    disabled={busy}
-                    onClick={() => {
-                      setKey("");
-                      setRememberKey(false);
-                      setHasPersistedKey(false);
-                      setModels(null);
-                      setModelStatus(null);
-                      void clearKey();
-                    }}
-                  >
-                    {tr("清除已保存的密钥")}
-                  </button>
-                )}
-              </div>
-            </div>
-            <div className="local-run-callout" role="note">
-              <div className="local-run-head">
-                <Icon name="shield" width="14" height="14" />
-                <span>
-                  {tr("不放心填入付费 Key？推荐先建临时子 Key，或一行命令本机直连运行（密钥永不出本机）")}
-                </span>
-              </div>
-              <div className="local-run-cmd-row">
-                <code className="local-run-code">{LOCAL_RUN_DOCKER_CMD}</code>
-                <button
-                  type="button"
-                  className={"local-run-copy" + (copiedLocalCmd ? " is-copied" : "")}
-                  onClick={() => void copyLocalCmd()}
-                  aria-label={tr("复制本机运行命令")}
-                >
-                  <Icon name={copiedLocalCmd ? "check" : "copy"} width="13" height="13" />
-                  <span>{copiedLocalCmd ? tr("已复制") : tr("复制命令")}</span>
-                </button>
-                <a
-                  className="local-run-link"
-                  href={LOCAL_RUN_RELEASES_URL}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >
-                  <span>{tr("下载单文件版")}</span>
-                  <Icon name="arrow" width="11" height="11" />
-                </a>
-              </div>
             </div>
           </div>
-          <div className="field model-field">
-            <label htmlFor="model">{tr("目标模型")}</label>
-            <ModelPicker
-              id="model"
-              value={model}
-              onChange={setModel}
-              options={models ?? stats?.supported_models ?? []}
-              disabled={busy}
-              loading={modelBusy}
-              refreshDisabled={!baseUrl || !key || busy || modelBusy}
-              onRefresh={loadModels}
-              placeholder={tr("例如 claude-sonnet-5-5")}
-              describedBy="model-help"
-              statusTone={modelStatus?.tone}
-              statusMessage={modelStatus?.text}
-            />
-            <small id="model-help">{tr("可选择或输入自定义名称，请求时原样发送；没有对应基线时不代表已验证型号。")}</small>
+          {inputNotice && (
+            <p className="input-clean-toast" role="status" aria-live="polite">
+              <Icon name="spark" width="13" height="13" />
+              <span>{inputNotice}</span>
+            </p>
+          )}
+          <div className="key-storage-row">
+            <label className="key-remember-toggle" htmlFor="remember-key">
+              <input
+                id="remember-key"
+                type="checkbox"
+                checked={rememberKey}
+                disabled={busy}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  setRememberKey(next);
+                  if (!next && (hasPersistedKey || hasSavedKey())) {
+                    setHasPersistedKey(false);
+                    void clearKey().then(() => setMemoryKey(key));
+                  }
+                }}
+              />
+              <span>{tr("在本机浏览器加密记住密钥（AES-GCM）")}</span>
+            </label>
+            {hasPersistedKey && (
+              <button
+                type="button"
+                className="key-forget"
+                disabled={busy}
+                onClick={() => {
+                  setKey("");
+                  setRememberKey(false);
+                  setHasPersistedKey(false);
+                  setModels(null);
+                  setModelStatus(null);
+                  void clearKey();
+                }}
+              >
+                {tr("清除已保存的密钥")}
+              </button>
+            )}
+          </div>
+          <div className="model-protocol-grid">
+            <div className="field model-field">
+              <div className="label-row">
+                <label htmlFor="model">{tr("目标模型")}</label>
+                <Hint
+                  label={tr("目标模型")}
+                  text={tr("可选择或输入自定义名称，请求时原样发送；没有对应基线时不代表已验证型号。")}
+                />
+              </div>
+              <ModelPicker
+                id="model"
+                value={model}
+                onChange={setModel}
+                options={models ?? stats?.supported_models ?? []}
+                disabled={busy}
+                loading={modelBusy}
+                refreshDisabled={!baseUrl || !key || busy || modelBusy}
+                hasFetchedModels={models !== null}
+                onRefresh={loadModels}
+                placeholder={tr("例如 claude-sonnet-5-5")}
+                statusTone={modelStatus?.tone}
+                statusMessage={modelStatus?.text}
+              />
+            </div>
+            <div className="field protocol-field">
+              <div className="label-row">
+                <label htmlFor="protocol">{tr("接口格式")}</label>
+                <Hint
+                  label={tr("接口格式说明")}
+                  text={tr("自适应按模型选择协议。Chat使用 /v1/chat/completions；Anthropic原生使用 /v1/messages；OpenAI原生使用 /v1/responses。手动选择不会自动换协议。")}
+                />
+              </div>
+              <Select
+                id="protocol"
+                value={protocol}
+                disabled={busy}
+                onChange={(e) => {
+                  setProtocol(e.target.value as typeof protocol);
+                  setModels(null);
+                  setModelStatus(null);
+                }}
+              >
+                <option value="auto">{tr("自适应")}</option>
+                <option value="chat">{tr("Chat Completions · OpenAI 兼容")}</option>
+                <option value="anthropic">{tr("Anthropic 原生")}</option>
+                <option value="openai">{tr("OpenAI 原生")}</option>
+              </Select>
+            </div>
           </div>
           <div className="preset-picker">
             <div className="preset-picker-head">
@@ -727,7 +853,11 @@ export default function DetectPage() {
                   forceCache: spec.id === "deep" && cardClaude,
                 });
                 const showCustomized =
-                  isSelected && spec.id === "standard" && customOverrideCount > 0;
+                  isSelected && customOverrideCount > 0;
+                const presetSummary =
+                  spec.id === "deep" && !showClaudeOptions
+                    ? "完整体检 + 缓存读写 + 多轮切池检测"
+                    : spec.summary;
                 return (
                   <button
                     key={spec.id}
@@ -736,11 +866,11 @@ export default function DetectPage() {
                     aria-checked={isSelected}
                     data-preset={spec.id}
                     disabled={busy}
+                    title={tr(presetSummary)}
                     className={"preset-card" + (isSelected ? " is-selected" : "")}
                     onClick={() => selectPreset(spec.id)}
                   >
                     <div className="preset-card-top">
-                      <span className="preset-radio" aria-hidden="true" />
                       <strong className="preset-title">{tr(spec.title)}</strong>
                       {showCustomized ? (
                         <span className="preset-badge is-custom">
@@ -750,34 +880,67 @@ export default function DetectPage() {
                         <span className="preset-badge">{tr(spec.badge)}</span>
                       ) : null}
                     </div>
+                    <p className="preset-desc">{tr(presetSummary)}</p>
                     <div className="preset-meta">
-                      <span>{formatTokenRangeCompact(cardEst.minK, cardEst.maxK, lang)}</span>
-                      <i aria-hidden="true">·</i>
-                      <span>{tr(spec.duration)}</span>
-                      <span className="preset-usd">
-                        {formatCostRange(cardEst.minUSD, cardEst.maxUSD, lang)}
+                      <span className="preset-meta-primary">
+                        <span>{tr(spec.duration)}</span>
+                        <i aria-hidden="true">·</i>
+                        <span className="preset-usd">
+                          {formatCostRange(cardEst.minUSD, cardEst.maxUSD, lang)}
+                        </span>
+                      </span>
+                      <span className="preset-tok">
+                        {formatTokenRangeCompact(cardEst.minK, cardEst.maxK, lang)}
                       </span>
                     </div>
-                    <p className="preset-desc">{tr(spec.summary)}</p>
                   </button>
                 );
               })}
             </div>
           </div>
-          <details
-            className="custom-options"
-            open={customOpen}
-            onToggle={(e) => setCustomOpen((e.currentTarget as HTMLDetailsElement).open)}
-          >
-            <summary>
-              <span className="custom-options-title">{tr("高级自定义选项")}</span>
-              <span className="custom-options-meta">
-                {customOverrideCount > 0
-                  ? tr("已选 {n} 项覆盖", { n: customOverrideCount })
-                  : tr("按需微调探针")}
-              </span>
-            </summary>
-            <div className="detect-extras">
+          <div className={"utility-strip" + (customOpen ? " is-open" : "")}>
+            <div className="utility-strip-main">
+              <p className="utility-estimate">
+                <span className="usage-note">
+                  {tr("预估消耗")} <b className="usage-estimate">{tokenEstimateText}</b>
+                </span>
+                <span className="usage-sep" aria-hidden="true">·</span>
+                <span className="usage-cost">{costEstimateText}</span>
+                <span className="usage-sep" aria-hidden="true">·</span>
+                <span className="usage-duration">{tr(durationKey)}</span>
+                <Hint
+                  label={tr("检测用量说明")}
+                  text={tr("预估包含输入、输出与缓存读写 token（按当前方案与模型档位校准估算，实际随思考长度、重试次数和上游口径浮动）。勾选多轮对话时直接复用对话缓存，不再跑 6 轮缓存探针。报告全站可见，有效期 30 天，完成后可在报告页和历史记录中查看实测消耗。")}
+                />
+              </p>
+              <button
+                type="button"
+                className={
+                  "utility-customize-btn" +
+                  (customOpen ? " is-open" : "") +
+                  (customOverrideCount > 0 ? " has-override" : "")
+                }
+                aria-expanded={customOpen}
+                aria-controls="custom-options-body"
+                onClick={() => setCustomOpen((v) => !v)}
+              >
+                <span>{tr("高级自定义选项")}</span>
+                {customOverrideCount > 0 && (
+                  <span className="utility-count">{customOverrideCount}</span>
+                )}
+                <Icon name="chevron" width="11" height="11" className="utility-chevron" />
+              </button>
+            </div>
+            <details
+              className="custom-options"
+              open={customOpen}
+              onToggle={(e) => setCustomOpen((e.currentTarget as HTMLDetailsElement).open)}
+            >
+              <summary className="custom-options-summary-hidden" tabIndex={-1} aria-hidden="true">
+                {tr("高级自定义选项")}
+              </summary>
+              <div id="custom-options-body" className="custom-options-body">
+                <div className="detect-extras">
               <div
                 className={"opt-chip is-pill" + (iqVisionOnly ? " is-on" : "")}
                 title={tr("可选。只测 9 道推理题与 1 道识图题，跳过指纹、注入、工具、联网与思维链等探针。")}
@@ -796,6 +959,7 @@ export default function DetectPage() {
                         setConversationOn(false);
                         setClaudeDeep(false);
                         setForceCache(false);
+                        setPelicanOn(false);
                       }
                     }}
                   />
@@ -991,80 +1155,105 @@ export default function DetectPage() {
                   )}
                 </small>
               </div>
-            </div>
-          </details>
-          <details className="advanced">
-            <summary>
-              {tr("高级设置")} <span>{tr("并发 · 超时")}</span>
-            </summary>
-            <div className="advanced-grid">
-              <div className="field">
-                <label htmlFor="concurrency">{tr("并发（0 = 全部并行）")}</label>
-                <input
-                  id="concurrency"
-                  type="number"
-                  min="0"
-                  max="32"
-                  disabled={busy}
-                  value={concurrency}
-                  onChange={(e) => setConcurrency(Number(e.target.value))}
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="timeout">{tr("单请求超时 / 秒")}</label>
-                <input
-                  id="timeout"
-                  type="number"
-                  min="10"
-                  max="600"
-                  disabled={busy}
-                  value={timeout}
-                  onChange={(e) => setTimeoutValue(Number(e.target.value))}
-                />
-              </div>
-            </div>
-          </details>
-          <div className="form-bottom">
-            <div className="form-bottom-row">
-              <p>
-                <span className="usage-note">
-                  {tr("预估消耗")} <b className="usage-estimate">{tokenEstimateText}</b>
-                </span>
-                <span className="usage-sep" aria-hidden="true">·</span>
-                <span className="usage-cost">{costEstimateText}</span>
-                <span className="usage-sep" aria-hidden="true">·</span>
-                <span className="usage-duration">{tr(durationKey)}</span>
-                <Hint
-                  label={tr("检测用量说明")}
-                  text={tr("预估包含输入、输出与缓存读写 token（按当前方案与模型档位校准估算，实际随思考长度、重试次数和上游口径浮动）。勾选多轮对话时直接复用对话缓存，不再跑 6 轮缓存探针。报告全站可见，有效期 30 天，完成后可在报告页和历史记录中查看实测消耗。")}
-                />
-              </p>
-              <button
-                className="btn-primary detect-button"
-                type="submit"
-                disabled={!canRun}
-                aria-busy={busy}
+              <div
+                className={"opt-chip is-pill" + (pelicanOn ? " is-on" : "")}
+                title={tr("可选。生成单文件内联 SVG 鹈鹕骑自行车动画，默认不跑。")}
               >
-                <Icon
-                  name={busy ? "spinner" : "scan"}
-                  className={busy ? "icon-spin" : ""}
+                <label className="opt-chip-toggle">
+                  <input
+                    type="checkbox"
+                    checked={pelicanOn}
+                    disabled={busy}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setPelicanOn(next);
+                      if (next) {
+                        setIqVisionOnly(false);
+                      }
+                    }}
+                  />
+                  <span>{tr("鹈鹕骑车画图")}</span>
+                </label>
+                <Hint
+                  label={tr("鹈鹕骑车画图说明")}
+                  text={tr("默认关闭。开启后要求模型生成内联 SVG 鹈鹕骑自行车循环动画（有 K 线识图时复用其多轮上下文融入收盘价总和，极速模式则融入动态 4 位编号），用于直观对比画功与防静态模板回放，不计入总分，耗时会增加 1–3 分钟。")}
                 />
-                {busy ? tr("正在检测…") : tr("一键检测")}
-                <Icon name="arrow" />
-              </button>
-            </div>
+                <small className="opt-cost">
+                  {formatTokenDelta(
+                    EXTRA_OPTION_TOKENS.pelican.minK,
+                    EXTRA_OPTION_TOKENS.pelican.maxK,
+                    lang,
+                  )}
+                </small>
+              </div>
+                </div>
+                <div className="advanced-inline">
+                  <div className="advanced-inline-head">
+                    <span>{tr("高级设置")}</span>
+                    <small>{tr("并发 · 超时")}</small>
+                  </div>
+                  <div className="advanced-grid">
+                    <div className="field">
+                      <label htmlFor="concurrency">{tr("并发（0 = 全部并行）")}</label>
+                      <input
+                        id="concurrency"
+                        type="number"
+                        min="0"
+                        max="32"
+                        disabled={busy}
+                        value={concurrency}
+                        onChange={(e) => setConcurrency(Number(e.target.value))}
+                      />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="timeout">{tr("单请求超时 / 秒")}</label>
+                      <input
+                        id="timeout"
+                        type="number"
+                        min="10"
+                        max="600"
+                        disabled={busy}
+                        value={timeout}
+                        onChange={(e) => setTimeoutValue(Number(e.target.value))}
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </details>
+          </div>
+          <div className="form-bottom">
+            <button
+              className="btn-primary detect-button"
+              type="submit"
+              disabled={!canRun}
+              aria-busy={busy}
+            >
+              <Icon
+                name={busy ? "spinner" : "scan"}
+                className={busy ? "icon-spin" : ""}
+              />
+              {busy ? tr("正在检测…") : tr("一键检测")}
+              <Icon name="arrow" />
+            </button>
           </div>
           {error && <ErrorFold text={error} />}
         </form>
         <div className="bank-strip">
-          <span>
-            <Icon name="layers" /> <b>{stats?.fingerprint_count ?? "—"}</b>{" "}
-            {tr("个可测模型")}
-          </span>
-          <Hint
-            label={tr("模型库说明")}
-            text={tr("服务端定期同步模型基线。数字指纹仅对库内候选比较，行为参考不等于型号证明。")}
-          />
+          <div className="bank-strip-left">
+            <span>
+              <Icon name="layers" /> <b>{stats?.fingerprint_count ?? "—"}</b>{" "}
+              {tr("个可测模型")}
+            </span>
+            <Hint
+              label={tr("模型库说明")}
+              text={tr("服务端定期同步模型基线。数字指纹仅对库内候选比较，行为参考不等于型号证明。")}
+            />
+          </div>
+          <a className="local-run-jump" href="#local-run">
+            <Icon name="shield" width="12" height="12" />
+            <span>{tr("本地零信任运行")}</span>
+          </a>
         </div>
       </section>
       </div>
@@ -1136,7 +1325,7 @@ export default function DetectPage() {
             placeholder={tr("输入问题，Ctrl + Enter 发送")}
             onKeyDown={(e) => {
               if (
-                e.ctrlKey &&
+                (e.metaKey || e.ctrlKey) &&
                 e.key === "Enter" &&
                 !asking &&
                 canRun &&
@@ -1178,6 +1367,35 @@ export default function DetectPage() {
           </div>
         )}
       </details>
+      <section className="local-run-callout" id="local-run" role="note">
+        <div className="local-run-head">
+          <Icon name="shield" width="14" height="14" />
+          <span>
+            {tr("不放心填入付费 Key？推荐先建临时子 Key，或一行命令本机直连运行（密钥永不出本机）")}
+          </span>
+        </div>
+        <div className="local-run-cmd-row">
+          <code className="local-run-code">{LOCAL_RUN_DOCKER_CMD}</code>
+          <button
+            type="button"
+            className={"local-run-copy" + (copiedLocalCmd ? " is-copied" : "")}
+            onClick={() => void copyLocalCmd()}
+            aria-label={tr("复制本机运行命令")}
+          >
+            <Icon name={copiedLocalCmd ? "check" : "copy"} width="13" height="13" />
+            <span>{copiedLocalCmd ? tr("已复制") : tr("复制命令")}</span>
+          </button>
+          <a
+            className="local-run-link"
+            href={LOCAL_RUN_RELEASES_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <span>{tr("下载单文件版")}</span>
+            <Icon name="arrow" width="11" height="11" />
+          </a>
+        </div>
+      </section>
       <SiteOverview />
     </div>
   );

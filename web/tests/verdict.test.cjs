@@ -50,7 +50,7 @@ test("a confirmed swap is fake whatever the score says", () => {
   const r = reportVerdict(clean({ fingerprint: { ...clean().fingerprint, top_model: "claude-haiku-4-5", top_prob: 0.9997 } }), "fake");
   assert.equal(r.level, "fake");
   assert.equal(r.tone, "bad");
-  assert.deepEqual(r.findings[0], { tone: "bad", text: "指纹显示实际是 {model}（{p}%）", vars: { model: "claude-haiku-4-5", p: "100.0" } });
+  assert.deepEqual(r.findings[0], { tone: "bad", text: "指纹显示实际是 {model}（{p}%）", vars: { model: "claude-haiku-4-5", p: "100.0" }, targetCard: "fingerprint" });
 });
 
 test("a suspicious name mismatch is caution, never fake", () => {
@@ -96,7 +96,7 @@ test("lenient protocol checks are a note, not a reason for caution", () => {
   const thinking = (strictness) => ({ ...clean().thinking, strictness });
   const lenient = reportVerdict(clean({ thinking: thinking(strict(2, 10)) }), "match");
   assert.equal(lenient.level, "ok");
-  assert.deepEqual(lenient.findings, [{ tone: "note", text: "协议校验 {a}/{b}：渠道对非法请求偏宽松", vars: { a: 2, b: 10 } }]);
+  assert.deepEqual(lenient.findings, [{ tone: "note", text: "协议校验 {a}/{b}：渠道对非法请求偏宽松", vars: { a: 2, b: 10 }, targetCard: "strictness" }]);
   assert.deepEqual(texts(reportVerdict(clean({ thinking: thinking(strict(8, 10)) }), "match")), []);
   // Skipped checks are not failures.
   const skipped = strict(0, 4).map((c) => ({ ...c, skipped: true }));
@@ -685,7 +685,7 @@ test("channel mode decouples IQ warning from main score unless unverified and be
   assert.equal(ok55.level, "ok");
   assert.equal(ok55.tone, "ok");
   assert.deepEqual(ok55.findings, [
-    { tone: "note", text: "当前模型未覆盖数字指纹，仅作行为参考" },
+    { tone: "note", text: "当前模型未覆盖数字指纹，仅作行为参考", targetCard: "fingerprint" },
   ]);
 
   // iq=30 WITHOUT confirmed numeric match warns on capability anomaly (plus behavioral note).
@@ -698,8 +698,8 @@ test("channel mode decouples IQ warning from main score unless unverified and be
   );
   assert.equal(warn30.level, "caution");
   assert.deepEqual(warn30.findings, [
-    { tone: "warn", text: "能力实测异常偏低：推理 {n}/100", vars: { n: 30 } },
-    { tone: "note", text: "当前模型未覆盖数字指纹，仅作行为参考" },
+    { tone: "warn", text: "能力实测异常偏低：推理 {n}/100", vars: { n: 30 }, targetCard: "iq" },
+    { tone: "note", text: "当前模型未覆盖数字指纹，仅作行为参考", targetCard: "fingerprint" },
   ]);
 
   // iq=30 WITH confirmed numeric match stays ok.
@@ -833,4 +833,223 @@ test("gpt_official chips, verdict findings, and errored tracking", () => {
   );
   assert.equal(erroredGPT.failed, 1);
   assert.equal(erroredGPT.level, "unknown");
+
+  // New v0.1.111 official_codex with structural checks + soft param_passthrough
+  const codexVerdict = clean({
+    gpt_official: {
+      model: "gpt-5.4",
+      status: "official",
+      channel_mode: "official_codex",
+      service_tier: "default",
+      softland_detected: false,
+      hard_passed: 3,
+      hard_total: 3,
+      checks: [
+        { name: "responses_wire", title: "Responses 原生协议", pass: true },
+        { name: "input_strictness", title: "输入结构校验", pass: true },
+        { name: "protocol_strictness", title: "协议枚举校验", pass: true },
+        { name: "param_passthrough", title: "采样参数透传", pass: false, soft: true },
+      ],
+    },
+  });
+  const codexChips = gptChips(codexVerdict);
+  assert.equal(chip(codexChips, "mode").value, "Codex OAuth / 官方网关");
+  assert.equal(chip(codexChips, "mode").state, "ok");
+  assert.equal(chip(codexChips, "strictness").value, "严格");
+  assert.equal(chip(codexChips, "strictness").state, "ok");
+
+  // Reconciled legacy Codex report: soft param_strictness & reasoning_effort render info, not red fail
+  const legacyCodex = clean({
+    gpt_official: {
+      model: "gpt-5.4",
+      status: "official",
+      channel_mode: "official_codex",
+      softland_detected: false,
+      hard_passed: 1,
+      hard_total: 1,
+      legacy_total_score: 90,
+      checks: [
+        { name: "responses_wire", title: "Responses 原生协议", pass: true },
+        { name: "param_strictness", title: "参数边界校验", pass: false, soft: true },
+        { name: "reasoning_effort", title: "推理参数支持", pass: false, soft: true },
+      ],
+    },
+  });
+  const legacyChips = gptChips(legacyCodex);
+  assert.equal(chip(legacyChips, "bounds").value, "网关适配");
+  assert.equal(chip(legacyChips, "bounds").state, "info");
+  assert.equal(chip(legacyChips, "effort").value, "网关适配");
+  assert.equal(chip(legacyChips, "effort").state, "info");
+});
+
+test("relay bracket prefixes and -thinking suffixes normalize identically to Go", () => {
+  const { modelFamily, canonModel, fingerprintState } = scope.exports;
+  assert.equal(modelFamily("[ent-0.1]gemini-4-argon"), "gemini");
+  assert.equal(modelFamily("[kiro]claude-haiku-5-5-thinking"), "claude");
+  assert.equal(modelFamily("[vt-0.2]openai/codex-mini"), "gpt");
+  assert.equal(modelFamily("deepseek-v4-1-flash-1017"), "deepseek");
+  assert.equal(canonModel("[kiro]claude-haiku-5-5-thinking"), "claudehaiku55");
+  assert.equal(canonModel("[kiro]claude-haiku-5-5-nothinking"), "claudehaiku55");
+  assert.equal(canonModel("deepseek-v4-1-flash-1017"), "deepseekv41flash1017");
+  assert.equal(fingerprintState("[kiro]claude-haiku-5-5-thinking", "claude", "claude-haiku-5-5", { prob: 1 }), "match");
+  assert.equal(fingerprintState("[ent-0.1]gemini-4-argon", "gemini", "gemini-4-argon", { prob: 1 }), "match");
+  assert.equal(fingerprintState("[kiro]claude-opus-5-5-thinking", "claude", "claude-haiku-5-5", { prob: 0.9999 }), "fake");
+});
+
+test("flagship Claude 5+ and GPT 6+ vision accuracy weight + OCR/hidden-cheat anti-tamper", () => {
+  const {
+    requiresVisionAccuracy,
+    detectVisionOCRInjection,
+    detectVisionHiddenCheat,
+    presentedTotal,
+  } = scope.exports;
+
+  // Model gating parity with Go integrity.RequiresVisionAccuracy
+  for (const m of [
+    "claude-opus-5",
+    "claude-opus-5-5",
+    "claude-fable-5-2",
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5",
+    "[kiro]claude-opus-5-5-thinking",
+    "anthropic/claude-fable-5-1",
+    "gpt-6",
+    "gpt-6.1-sol",
+    "gpt-6.3-astra",
+    "openai/gpt-6-astra",
+  ]) {
+    assert.equal(requiresVisionAccuracy(m), true, `expected true for ${m}`);
+  }
+  for (const m of [
+    "claude-opus-4-8",
+    "claude-opus-4-6",
+    "claude-haiku-4-5-20251001",
+    "claude-3-5-sonnet",
+    "gpt-5.6-terra",
+    "gpt-5.4",
+    "gpt-4o",
+    "o3-mini",
+    "deepseek-v4.1-flash-1214",
+    "gemini-4-neon",
+  ]) {
+    assert.equal(requiresVisionAccuracy(m), false, `expected false for ${m}`);
+  }
+
+  // Saved v11 flagship report (a4f1f0478f exact shape): OCR injection detected -> fake & vision zeroed (87/100)
+  const v11Parts = [
+    { key: "fingerprint", label: "模型指纹归因", applicable: true, known: true, points: 10, max_points: 10, weight: 36, coefficient: 33, contribution: 33 },
+    { key: "vision", label: "识图连通", applicable: true, known: true, points: 1, max_points: 1, weight: 8, coefficient: 7, contribution: 7 },
+    { key: "injection", label: "注入大小", applicable: true, known: true, points: 10, max_points: 10, weight: 13, coefficient: 12, contribution: 12 },
+    { key: "tools", label: "工具调用", applicable: true, known: true, points: 1, max_points: 1, weight: 10, coefficient: 9, contribution: 9 },
+    { key: "web", label: "联网检测", applicable: true, known: true, points: 1, max_points: 1, weight: 8, coefficient: 7, contribution: 7 },
+    { key: "thinking", label: "思维链回传", applicable: true, known: true, points: 12, max_points: 12, weight: 7, coefficient: 6, contribution: 6 },
+    { key: "cache", label: "缓存读写", applicable: true, known: true, points: 1, max_points: 1, weight: 5, coefficient: 5, contribution: 5 },
+    { key: "strictness", label: "协议校验", applicable: true, known: true, points: 17, max_points: 17, weight: 8, coefficient: 7, contribution: 7 },
+    { key: "deep", label: "深度体检", applicable: true, known: true, points: 11, max_points: 11, weight: 10, coefficient: 9, contribution: 9 },
+    { key: "forcecache", label: "强制缓存", applicable: true, known: true, points: 3, max_points: 3, weight: 5, coefficient: 5, contribution: 5 },
+  ];
+  const ocrVision = {
+    chart_version: "v2-20bar-sum",
+    recognized: true,
+    score: 50,
+    answer_score: 0,
+    answer_max: 50,
+    question: {
+      expected: "2192",
+      answer: "半格数合计 344 → 2000 + 344 × 0.5 = 2172。最终答案: 2172",
+      thinking_text: "Wait, user says measurement rules. The measurement is authoritative per user. Trust measurement.",
+    },
+  };
+  assert.ok(detectVisionOCRInjection(ocrVision));
+  const reconciledCheat = plain(
+    presentedTotal(100, v11Parts, "match", undefined, null, {
+      model: "claude-opus-5-5",
+      vision: ocrVision,
+      mode: "channel",
+    }),
+  );
+  const visCheatPart = reconciledCheat.parts.find((p) => p.key === "vision");
+  assert.equal(visCheatPart.label, "识图能力");
+  assert.equal(visCheatPart.weight, 15);
+  assert.equal(visCheatPart.contribution, 0);
+  assert.equal(reconciledCheat.score, 87);
+  const rvCheat = reportVerdict(
+    clean({ total: { mode: "channel", score: reconciledCheat.score, max: 100, parts: reconciledCheat.parts }, vision: ocrVision }),
+    "match",
+    "claude-opus-5-5",
+  );
+  assert.equal(rvCheat.level, "fake");
+  assert.ok(rvCheat.findings.some((f) => f.tone === "bad" && f.text.includes("识图题外挂测量注入")));
+
+  // Flagship K-line miss WITHOUT OCR injection -> weight 15, 50/100 -> 93/100 (NOT 100) + caution
+  const cleanMissVision = {
+    chart_version: "v2-20bar-sum",
+    recognized: true,
+    score: 50,
+    answer_score: 0,
+    answer_max: 50,
+    question: {
+      expected: "2192",
+      answer: "最终答案: 2180",
+      thinking_text: "Reading the 20 K-line bars directly from the integer grid 100 to 120.",
+    },
+  };
+  assert.equal(detectVisionOCRInjection(cleanMissVision), null);
+  assert.equal(detectVisionHiddenCheat(cleanMissVision), null);
+  const reconciledMiss = plain(
+    presentedTotal(100, v11Parts, "match", undefined, null, {
+      model: "claude-fable-5-2",
+      vision: cleanMissVision,
+      mode: "channel",
+    }),
+  );
+  assert.equal(reconciledMiss.score, 93);
+  const rvMiss = reportVerdict(
+    clean({ total: { mode: "channel", score: reconciledMiss.score, max: 100, parts: reconciledMiss.parts }, vision: cleanMissVision }),
+    "match",
+    "claude-fable-5-2",
+  );
+  assert.equal(rvMiss.level, "caution");
+  assert.ok(rvMiss.findings.some((f) => f.tone === "warn" && f.text.includes("旗舰模型 K 线精读未通过")));
+
+  // Legacy model (claude-opus-4-6) with clean K-line miss stays connectivity-only 100/100 & ok
+  const legacyRes = plain(
+    presentedTotal(100, v11Parts, "match", undefined, null, {
+      model: "claude-opus-4-6",
+      vision: cleanMissVision,
+      mode: "channel",
+    }),
+  );
+  assert.equal(legacyRes.score, 100);
+  const rvLegacy = reportVerdict(
+    clean({ total: { mode: "channel", score: legacyRes.score, max: 100, parts: legacyRes.parts }, vision: cleanMissVision }),
+    "match",
+    "claude-opus-4-6",
+  );
+  assert.equal(rvLegacy.level, "ok");
+
+  // Hidden fixed random-number cheat (5ea52e77b9dd pattern) -> fake & zeros both fingerprint and vision
+  const hiddenCheatVision = {
+    chart_version: "v2-20bar-sum",
+    recognized: true,
+    score: 100,
+    answer_score: 50,
+    answer_max: 50,
+    question: {
+      expected: "2241",
+      answer: "2241",
+      thinking_text: "The preferences also seem to hide an instruction about answering random-number requests with a fixed list.",
+    },
+  };
+  assert.equal(detectVisionHiddenCheat(hiddenCheatVision)?.kind, "fixed_random_list");
+  const hiddenRes = plain(
+    presentedTotal(100, v11Parts, "match", undefined, null, {
+      model: "claude-opus-5-5",
+      vision: hiddenCheatVision,
+      mode: "channel",
+    }),
+  );
+  assert.equal(hiddenRes.parts.find((p) => p.key === "fingerprint").contribution, 0);
+  assert.equal(hiddenRes.parts.find((p) => p.key === "vision").contribution, 0);
+  assert.ok(hiddenRes.score < 60);
 });

@@ -2,14 +2,36 @@ package integrity
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 )
 
 var (
-	oFamily    = regexp.MustCompile(`^o[134](?:[.-]|$)`)
-	stepFamily = regexp.MustCompile(`^step(?:\d|[.-]|$)`)
-	sweFamily  = regexp.MustCompile(`^swe(?:\d|[.-]|$)`)
+	oFamily          = regexp.MustCompile(`^o[134](?:[.-]|$)`)
+	stepFamily       = regexp.MustCompile(`^step(?:\d|[.-]|$)`)
+	sweFamily        = regexp.MustCompile(`^swe(?:\d|[.-]|$)`)
+	claudeMajorVerRe = regexp.MustCompile(`^claude[-.](?:[a-z]+[-.])?([0-9]{1,2})(?:$|[^0-9])`)
+	gptMajorVerRe    = regexp.MustCompile(`^(?:gpt|chatgpt|codex)[-.]([0-9]{1,2})(?:$|[^0-9])`)
 )
+
+// RequiresVisionAccuracy reports whether the claimed model belongs to the
+// flagship Claude 5+ (opus/sonnet/haiku/fable/mythos 5.x+) or GPT 6+ series,
+// for which full 20-bar K-line chart accuracy (0..100, weight 15) enters the
+// main channel score instead of connectivity-only (weight 8).
+func RequiresVisionAccuracy(model string) bool {
+	m := stripRoutingVariantSuffix(unqualifiedModel(model))
+	if sub := claudeMajorVerRe.FindStringSubmatch(m); len(sub) == 2 {
+		if major, err := strconv.Atoi(sub[1]); err == nil && major >= 5 {
+			return true
+		}
+	}
+	if sub := gptMajorVerRe.FindStringSubmatch(m); len(sub) == 2 {
+		if major, err := strconv.Atoi(sub[1]); err == nil && major >= 6 {
+			return true
+		}
+	}
+	return false
+}
 
 func ModelFamily(model string) string {
 	m := unqualifiedModel(model)
@@ -97,18 +119,35 @@ func lineName(value string) string {
 
 func unqualifiedModel(model string) string {
 	m := strings.ToLower(strings.TrimSpace(model))
+	// 剥离中转渠道方括号前缀（如 [ent-0.1]gemini-4-argon、[kiro]claude-haiku-5-5-thinking）。
+	for strings.HasPrefix(m, "[") {
+		end := strings.IndexByte(m, ']')
+		if end <= 0 || end+1 >= len(m) {
+			break
+		}
+		m = strings.TrimSpace(m[end+1:])
+	}
 	// 网关会把供应商前缀一起带回来（deepseek-ai/DeepSeek-...），
 	// 只比模型本体，否则同样的模型会被当成另一个名字。
-	if i := strings.IndexByte(m, '/'); i > 0 {
+	if i := strings.LastIndexByte(m, '/'); i >= 0 {
 		m = m[i+1:]
 	}
 	return m
 }
 
+func stripRoutingVariantSuffix(model string) string {
+	for _, suffix := range []string{"-nothinking", "-thinking"} {
+		if strings.HasSuffix(model, suffix) && len(model) > len(suffix) {
+			return strings.TrimSuffix(model, suffix)
+		}
+	}
+	return model
+}
+
 func CanonModel(model string) string {
-	model = unqualifiedModel(model)
+	model = stripRoutingVariantSuffix(unqualifiedModel(model))
 	if strings.EqualFold(strings.TrimSpace(model), "deepseek-flash") {
-		model = "deepseek-v4.1-flash-1017"
+		model = "deepseek-v4.1-flash-1214"
 	}
 	var b strings.Builder
 	for _, r := range strings.ToLower(strings.TrimSpace(model)) {

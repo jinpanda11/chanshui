@@ -10,9 +10,11 @@ import (
 	"github.com/kiss-kedaya/chanshui/internal/fingerprint"
 	"github.com/kiss-kedaya/chanshui/internal/gateway"
 	"github.com/kiss-kedaya/chanshui/internal/gptcheck"
+	"github.com/kiss-kedaya/chanshui/internal/history"
 	"github.com/kiss-kedaya/chanshui/internal/kimicheck"
 
 	"context"
+	cryptorand "crypto/rand"
 	"encoding/json"
 	"fmt"
 	"github.com/kiss-kedaya/chanshui/internal/inject"
@@ -21,9 +23,11 @@ import (
 	"github.com/kiss-kedaya/chanshui/internal/knowledge"
 	"github.com/kiss-kedaya/chanshui/internal/thinking"
 	"github.com/kiss-kedaya/chanshui/internal/tokeninflation"
+	"log"
 	"math"
 	"math/rand"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -207,6 +211,133 @@ func (a behaviorAdapter) Call(ctx context.Context, model, prompt string, max int
 	return m.Answer, nil
 }
 func (s *Server) numeric(ctx context.Context, g gateway.Client, q Request) (any, error) {
+	return s.numericCore(ctx, g, q, false)
+}
+
+type dynamicTrapRun struct {
+	trap   fingerprint.DynamicTrap
+	out    fingerprint.Output
+	ev     map[string]any
+	nums   []int
+	eval   dynamicTrapEval
+	ms     int64
+	status int
+	usable bool
+	err    string
+	attr   fingerprint.Attribution
+}
+
+func evalConfirmedTrapExposure(model, claimedFamily string, outs []fingerprint.Output, bank *fingerprint.Bank, minOutputs int) map[string]any {
+	combined := fingerprint.Attribute(outs, bank)
+	if combined.UsedOutputs < minOutputs {
+		return nil
+	}
+	if integrity.FingerprintState(model, combined.Family, combined.TopModel) != integrity.FingerprintFake {
+		return nil
+	}
+	combCrossFamily := claimedFamily != "" &&
+		integrity.FingerprintFamily(combined.Family) != "" &&
+		integrity.FingerprintFamily(combined.Family) != "unknown" &&
+		integrity.FingerprintFamily(combined.Family) != claimedFamily
+	combClaimedFamilyProb := 0.0
+	hardSwapProb := 0.0
+	winningLineProb := 0.0
+	for _, cand := range combined.Results {
+		if claimedFamily != "" && integrity.ModelFamily(cand.ModelID) == claimedFamily {
+			combClaimedFamilyProb += cand.Prob
+		}
+		if integrity.FingerprintState(model, cand.Family, cand.ModelID) == integrity.FingerprintFake {
+			hardSwapProb += cand.Prob
+		}
+		if integrity.FingerprintState(combined.TopModel, cand.Family, cand.ModelID) != integrity.FingerprintFake {
+			winningLineProb += cand.Prob
+		}
+	}
+	nonClaimedProb := 1.0 - combClaimedFamilyProb
+	if !combCrossFamily {
+		nonClaimedProb = hardSwapProb
+	}
+	confirmedExposure := (combCrossFamily && (combined.FamilyProb >= 0.98 || (combined.FamilyProb >= 0.85 && nonClaimedProb >= 0.995))) ||
+		(!combCrossFamily && ((!combined.LowConfidence && combined.TopProb >= 0.995) || (winningLineProb >= 0.85 && hardSwapProb >= 0.995)))
+	if !confirmedExposure {
+		return nil
+	}
+	disp := combined.TopModel
+	if ref := bank.NumericModel(combined.TopModel); ref != nil && ref.DisplayName != "" {
+		disp = ref.DisplayName
+	}
+	confProb := combined.TopProb
+	if combCrossFamily && combined.FamilyProb > confProb {
+		confProb = combined.FamilyProb
+	}
+	if !combCrossFamily && winningLineProb > confProb {
+		confProb = winningLineProb
+	}
+	return map[string]any{
+		"top_model":        combined.TopModel,
+		"top_display":      disp,
+		"family":           combined.Family,
+		"family_prob":      combined.FamilyProb,
+		"non_claimed_prob": nonClaimedProb,
+		"top_prob":         confProb,
+		"samples":          combined.UsedOutputs,
+	}
+}
+
+func numericProbeMaxTokens(bank *fingerprint.Bank, model string) int {
+	if ref := bank.NumericModel(model); ref != nil && ref.ReferenceSamples > 0 {
+		return 16384
+	}
+	switch integrity.ModelFamily(model) {
+	case "deepseek", "kimi", "glm", "minimax":
+		return 16384
+	}
+	return 4096
+}
+
+func medianInt64(vals []int64) int64 {
+	if len(vals) == 0 {
+		return 0
+	}
+	cp := append([]int64(nil), vals...)
+	sort.Slice(cp, func(i, j int) bool { return cp[i] < cp[j] })
+	mid := len(cp) / 2
+	if len(cp)%2 == 1 {
+		return cp[mid]
+	}
+	return (cp[mid-1] + cp[mid]) / 2
+}
+
+func newSessionPromptCacheKey() string {
+	var b [16]byte
+	if _, err := cryptorand.Read(b[:]); err == nil {
+		b[6] = (b[6] & 0x0f) | 0x40
+		b[8] = (b[8] & 0x3f) | 0x80
+		return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+			b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+	}
+	return fmt.Sprintf("conv-%d", time.Now().UnixNano())
+}
+
+func runDynamicTrapProbe(ctx context.Context, g gateway.Client, q Request, bank *fingerprint.Bank, trap fingerprint.DynamicTrap, minValid int) dynamicTrapRun {
+	maxTokens := numericProbeMaxTokens(bank, q.Model)
+	numReq := gateway.CallRequest{
+		Model:                 q.Model,
+		Prompt:                trap.Prompt,
+		MaxTokens:             maxTokens,
+		Stream:                g.ProtocolFor(q.Model) != "messages",
+		TimeoutSeconds:        q.Timeout,
+		SuppressDefaultEffort: true,
+	}
+	m, e := g.CallMessages(ctx, numReq)
+	errText := m.Err
+	if e != nil {
+		errText = e.Error()
+	}
+	return buildDynamicTrapRun(trap, m, errText, bank, minValid)
+}
+
+func (s *Server) numericCore(ctx context.Context, g gateway.Client, q Request, enableDynamicTrap bool) (any, error) {
 	bank := s.currentBank()
 	if !familyHasNumericBaseline(bank, q.Model) {
 		b, e := fingerprint.CompareBehavior(ctx, behaviorAdapter{g, q.Timeout}, q.Model, bank, fingerprint.Attribution{
@@ -224,11 +355,15 @@ func (s *Server) numeric(ctx context.Context, g gateway.Client, q Request) (any,
 	const confidenceTarget = 0.90
 	const maxRequests = 10
 	minValid := bank.Numeric.MinimumValidNumbers
-	challenges := fingerprint.GenerateChallenges(maxRequests, rand.New(rand.NewSource(time.Now().UnixNano())))
+	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
+	challenges := fingerprint.GenerateChallenges(maxRequests, rng)
 	outs := make([]fingerprint.Output, 0, maxSamples)
-	evidence := make([]any, 0, maxRequests)
+	evidence := make([]any, 0, maxRequests+2)
 	requests := 0
 	firstError := ""
+	var trap1 *dynamicTrapRun
+	var trap2 *dynamicTrapRun
+	var trap3 *dynamicTrapRun
 	for len(outs) < maxSamples && requests < len(challenges) {
 		if ctx.Err() != nil {
 			break
@@ -249,21 +384,37 @@ func (s *Server) numeric(ctx context.Context, g gateway.Client, q Request) (any,
 		}
 		slots := make([]slot, batch)
 		var batchWG sync.WaitGroup
+		runTrapNow := enableDynamicTrap && requests == 0
+		trapSlot := -1
+		var firstTrapCfg fingerprint.DynamicTrap
+		if runTrapNow {
+			firstTrapCfg = fingerprint.GenerateDynamicTrap("numeric-trap-1", rng)
+			trapSlot = rng.Intn(batch + 1)
+		}
+		launchTrap := func() {
+			batchWG.Add(1)
+			go func(cfg fingerprint.DynamicTrap) {
+				defer batchWG.Done()
+				res := runDynamicTrapProbe(ctx, g, q, bank, cfg, minValid)
+				trap1 = &res
+			}(firstTrapCfg)
+		}
 		for i := 0; i < batch; i++ {
+			if runTrapNow && i == trapSlot {
+				launchTrap()
+			}
 			ch := challenges[requests+i]
 			batchWG.Add(1)
 			go func(i int, ch fingerprint.Challenge) {
 				defer batchWG.Done()
 				// Messages prefers a buffered response for long numeric samples.
 				// Responses/Chat stream by default; some gateways require it.
-				maxTokens := 4096
-				if ref := bank.NumericModel(q.Model); (ref != nil && ref.ReferenceSamples > 0) || integrity.ModelFamily(q.Model) == "deepseek" {
-					maxTokens = 16384
-				}
+				maxTokens := numericProbeMaxTokens(bank, q.Model)
+				// Keep DeepSeek numeric probes aligned with upstream lm-detector &
+				// local baselines (default thinking ON within max_tokens=16384).
+				// Forcing reasoning_effort="none" triggers runaway 5,400-number
+				// loops and short undershoots on DeepSeek-V4.1-Flash.
 				numReq := gateway.CallRequest{Model: q.Model, Prompt: ch.Prompt, MaxTokens: maxTokens, Stream: g.ProtocolFor(q.Model) != "messages", TimeoutSeconds: q.Timeout, SuppressDefaultEffort: true}
-				if integrity.ModelFamily(q.Model) == "deepseek" {
-					numReq.Effort = "none"
-				}
 				m, e := g.CallMessages(ctx, numReq)
 				errText := m.Err
 				if e != nil {
@@ -283,6 +434,9 @@ func (s *Server) numeric(ctx context.Context, g gateway.Client, q Request) (any,
 				}
 			}(i, ch)
 		}
+		if runTrapNow && trapSlot == batch {
+			launchTrap()
+		}
 		batchWG.Wait()
 		requests += batch
 		failedRequests, permanent := 0, false
@@ -298,6 +452,9 @@ func (s *Server) numeric(ctx context.Context, g gateway.Client, q Request) (any,
 			if sl.ok && len(outs) < maxSamples {
 				outs = append(outs, sl.out)
 			}
+		}
+		if runTrapNow && trap1 != nil {
+			evidence = append(evidence, trap1.ev)
 		}
 		// More challenge text cannot fix credentials or an exhausted upstream
 		// outage. Keep the ten-challenge budget for successful but unusable output.
@@ -318,6 +475,58 @@ func (s *Server) numeric(ctx context.Context, g gateway.Client, q Request) (any,
 		}
 	}
 	a := fingerprint.Attribute(outs, bank)
+	// Layer 2 confirmation trap (up to 3 total slots; honest channels only run 1):
+	// Fires confirmation when trap #1 failed the dynamic rule, returned an
+	// inconclusive/truncated/empty response while normal sampling succeeded,
+	// attributed to a confirmed substitution (even when normal sampling landed
+	// on LowConfidence/non-fake via mixed-pool dilution), or showed anomalously
+	// weak attribution with >2x latency. If one of trap #1/#2 is inconclusive
+	// while the other fails or diverges, fires trap #3 so cheaters cannot dodge
+	// confirmation by dropping/truncating a single trap.
+	var dynamicTrapExposed map[string]any
+	traps := make([]*dynamicTrapRun, 0, 3)
+	if trap1 != nil {
+		traps = append(traps, trap1)
+	}
+	if enableDynamicTrap && trap1 != nil && ctx.Err() == nil && a.UsedOutputs >= minSamples {
+		var normalMs []int64
+		for _, rawEv := range evidence {
+			mEv, ok := rawEv.(map[string]any)
+			if !ok {
+				continue
+			}
+			if isTrap, _ := mEv["trap"].(bool); isTrap {
+				continue
+			}
+			if okSample, _ := mEv["usable"].(bool); !okSample {
+				continue
+			}
+			if ms, ok := mEv["ms"].(int64); ok && ms > 0 {
+				normalMs = append(normalMs, ms)
+			}
+		}
+		judge := newTrapJudge(q.Model, bank, a, medianInt64(normalMs))
+		if !judge.permanentErr(trap1) && (judge.needsConfirm(trap1) || judge.inconclusive(trap1)) {
+			cfg2 := fingerprint.GenerateDynamicTrap("numeric-trap-2", rng)
+			res2 := runDynamicTrapProbe(ctx, g, q, bank, cfg2, minValid)
+			trap2 = &res2
+			traps = append(traps, trap2)
+			evidence = append(evidence, trap2.ev)
+
+			// If one of trap #1/#2 was inconclusive (empty/"ok"/truncated/transient)
+			// while the other failed or diverged, OR one failed while the other
+			// diverged without yet hitting the strict single-sample exposure bar,
+			// run a single bounded trap #3 confirmation so cheaters cannot escape.
+			if ctx.Err() == nil && judge.needsTrap3(trap1, trap2) {
+				cfg3 := fingerprint.GenerateDynamicTrap("numeric-trap-3", rng)
+				res3 := runDynamicTrapProbe(ctx, g, q, bank, cfg3, minValid)
+				trap3 = &res3
+				traps = append(traps, trap3)
+				evidence = append(evidence, trap3.ev)
+			}
+			dynamicTrapExposed = judge.exposure(traps)
+		}
+	}
 	res := []map[string]any{}
 	for _, v := range a.Results {
 		if v.Prob <= 0 {
@@ -344,6 +553,12 @@ func (s *Server) numeric(ctx context.Context, g gateway.Client, q Request) (any,
 		topDisplay = ref.DisplayName
 	}
 	out := map[string]any{"basis": "numeric", "family": family, "family_name": familyName, "family_prob": a.FamilyProb, "top_model": a.TopModel, "top_display": topDisplay, "top_prob": a.TopProb, "results": res, "used_outputs": a.UsedOutputs, "requests": requests, "low_confidence": a.LowConfidence || a.UsedOutputs < minSamples, "sample_min": minSamples, "sample_limit": maxSamples, "confidence_target": confidenceTarget, "confidence_reached": a.TopProb >= confidenceTarget, "evidence": evidence, "note": note}
+	if trap1 != nil {
+		out["dynamic_trap"] = summarizeDynamicTraps(traps, dynamicTrapExposed)
+	}
+	if dynamicTrapExposed != nil {
+		out["dynamic_trap_exposed"] = dynamicTrapExposed
+	}
 	if ref := bank.NumericModel(a.TopModel); ref != nil && ref.ReferenceSamples > 0 {
 		out["reference"] = map[string]any{"training_samples": ref.ReferenceSamples, "aliases": ref.Aliases, "calibration": "inherited_candidate_weights_not_recalibrated"}
 	}
@@ -503,6 +718,8 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 				t.Verdict.GPTOfficial = result
 			case "vision":
 				t.Verdict.Vision = result
+			case "pelican":
+				t.Verdict.Pelican = result
 			}
 			for i := range t.Probes {
 				if t.Probes[i].ID == id {
@@ -531,7 +748,7 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 		jobWithSignal(id, f, nil)
 	}
 	fingerprintStarted := make(chan struct{})
-	jobWithSignal("fingerprint", func() (any, error) { return s.numeric(ctx, cloneClientIdentity(g), q) }, fingerprintStarted)
+	jobWithSignal("fingerprint", func() (any, error) { return s.numericCore(ctx, cloneClientIdentity(g), q, true) }, fingerprintStarted)
 	// Give the fingerprint probes the first upstream slots with a jittered
 	// delay (30–120ms) so fan-out shapes do not form a static timing signature.
 	<-fingerprintStarted
@@ -734,13 +951,66 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 			return v, nil
 		})
 	}
-	if item, ok := visionQuestion(t.questions); ok {
-		job("vision", func() (any, error) {
-			v, e := s.askQuestion(ctx, cloneClientIdentity(g), q, item)
-			if v.Skipped {
-				e = nil
+	var (
+		visionSeedMu sync.Mutex
+		visionSeed   *pelicanVisionSeed
+		visionDone   = make(chan struct{})
+	)
+	if clientErr == nil && (selected == nil || selected["vision"]) {
+		if item, ok := visionQuestion(t.questions); ok {
+			job("vision", func() (any, error) {
+				defer close(visionDone)
+				v, e := s.askQuestion(ctx, cloneClientIdentity(g), q, item)
+				if v.Skipped {
+					e = nil
+				}
+				visionSeedMu.Lock()
+				visionSeed = &pelicanVisionSeed{
+					Item:   item,
+					Result: v,
+					OK:     e == nil && v.Error == "" && !v.Skipped,
+				}
+				visionSeedMu.Unlock()
+				return visionResultFor(item, v, e, q.Model), e
+			})
+		} else {
+			close(visionDone)
+		}
+	} else {
+		// On pelican-only retries where vision already succeeded in a prior run,
+		// reconstruct the Turn 1 K-line seed from persisted vision verdict + chart.
+		t.mu.Lock()
+		prevVision := t.Verdict.Vision
+		prevQuestions := append([]iq.Question(nil), t.questions...)
+		t.mu.Unlock()
+		if seed := rebuildPelicanVisionSeed(prevVision, prevQuestions); seed != nil {
+			visionSeedMu.Lock()
+			visionSeed = seed
+			visionSeedMu.Unlock()
+		}
+		close(visionDone)
+	}
+	hasPelicanProbe := false
+	t.mu.Lock()
+	for _, p := range t.Probes {
+		if p.ID == "pelican" {
+			hasPelicanProbe = true
+			break
+		}
+	}
+	taskIDForPelican, taskSourceForPelican, taskCreatedForPelican, taskExpiresForPelican := t.ID, t.Source, t.CreatedAt, t.ExpiresAt
+	t.mu.Unlock()
+	if hasPelicanProbe && (selected == nil || selected["pelican"]) {
+		job("pelican", func() (any, error) {
+			select {
+			case <-visionDone:
+			case <-ctx.Done():
+				return map[string]string{"error": ctx.Err().Error()}, ctx.Err()
 			}
-			return visionResult(item, v, e), e
+			visionSeedMu.Lock()
+			seed := visionSeed
+			visionSeedMu.Unlock()
+			return s.runPelicanProbe(ctx, cloneClientIdentity(g), q, taskIDForPelican, taskSourceForPelican, taskCreatedForPelican, taskExpiresForPelican, seed)
 		})
 	}
 	wg.Wait()
@@ -822,13 +1092,37 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 		t.mu.Unlock()
 	}
 	t.mu.Lock()
+	fpSamples := extractFingerprintSamplesFromVerdict(t.Verdict.Fingerprint)
+	taskID, taskModel, taskExpires := t.ID, t.Model, t.ExpiresAt
+	t.mu.Unlock()
+
+	var replayHit *history.FingerprintReplayHit
+	if s.store != nil && len(fpSamples) > 0 {
+		lookupCtx, lookupCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		if hit, err := s.store.FindFingerprintReplayMatch(lookupCtx, taskID, fpSamples); err == nil && hit != nil {
+			replayHit = hit
+		}
+		lookupCancel()
+	}
+
+	t.mu.Lock()
 	lines := t.buildIQVerdict(true)
 	sections := taskSections(t, selected)
-	if ac := evaluateAntiCheat(t.Verdict, q.Model); ac != nil && ac.Detected {
+	if ac := evaluateAntiCheatWithReplay(t.Verdict, q.Model, replayHit); ac != nil && ac.Detected {
 		t.Verdict.AntiCheat = sanitize(ac, q.Key)
 	}
 	t.Verdict.Integrity = buildIntegrity(t.Verdict, lines, q.Model, sections)
 	t.Verdict.Total = buildTotalFor(t.Verdict, q.Model, sections)
+	var finalTotalScore *int
+	if tot, ok := t.Verdict.Total.(integrity.Total); ok {
+		sc := tot.Score
+		finalTotalScore = &sc
+	}
+	hasPelicanVerdict := t.Verdict.Pelican != nil
+	pelicanFlagged := false
+	if ac, ok := decodeInto[AntiCheatVerdict](t.Verdict.AntiCheat); ok && ac.Detected {
+		pelicanFlagged = true
+	}
 	if capSummary := buildCapability(t.Verdict, q.Model, sections); capSummary != nil {
 		t.Verdict.Capability = capSummary
 	} else {
@@ -850,6 +1144,100 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 	t.refreshUsageLocked()
 	t.mu.Unlock()
 	s.persist(t)
+	if s.store != nil && len(fpSamples) > 0 {
+		idxCtx, idxCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = s.store.IndexFingerprintSamples(idxCtx, taskID, taskModel, taskExpires, fpSamples)
+		idxCancel()
+	}
+	if s.store != nil && hasPelicanVerdict && finalTotalScore != nil {
+		scCtx, scCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = s.store.UpdatePelicanVerdict(scCtx, taskID, *finalTotalScore, pelicanFlagged)
+		scCancel()
+	}
+}
+
+const fpReplayBackfillStateKey = "fp_replay_index_v01119_v1"
+
+func extractFingerprintSamplesFromVerdict(rawFP any) []history.FingerprintSample {
+	fp, ok := decodeInto[acFingerprint](rawFP)
+	if !ok || len(fp.Evidence) == 0 {
+		return nil
+	}
+	out := make([]history.FingerprintSample, 0, len(fp.Evidence))
+	for _, ev := range fp.Evidence {
+		if ev.Error != "" || strings.TrimSpace(ev.Answer) == "" {
+			continue
+		}
+		text := ev.Answer
+		if ev.Trap && ev.Anchor != "" {
+			text = fingerprint.StripAnchor(text, ev.Anchor)
+		}
+		nums := fingerprint.ParseNumbers(text)
+		if len(nums) >= 120 {
+			out = append(out, history.FingerprintSample{SampleID: ev.ID, Nums: nums})
+		}
+	}
+	return out
+}
+
+func extractFingerprintSamplesFromVerdictJSON(raw json.RawMessage) []history.FingerprintSample {
+	if len(raw) == 0 {
+		return nil
+	}
+	var doc struct {
+		Fingerprint acFingerprint `json:"fingerprint"`
+	}
+	if json.Unmarshal(raw, &doc) != nil || len(doc.Fingerprint.Evidence) == 0 {
+		return nil
+	}
+	return extractFingerprintSamplesFromVerdict(doc.Fingerprint)
+}
+
+func rebuildPelicanVisionSeed(rawVision any, questions []iq.Question) *pelicanVisionSeed {
+	vis, ok := decodeInto[acVision](rawVision)
+	if !ok || vis.Error != "" || vis.Skipped || vis.Question == nil || vis.Question.Error != "" || vis.Question.Skipped {
+		return nil
+	}
+	item, found := visionQuestion(questions)
+	if !found {
+		return nil
+	}
+	item = iq.WithChartImage(item)
+	if len(item.ImagePNG) == 0 || strings.TrimSpace(item.Answer) == "" {
+		return nil
+	}
+	return &pelicanVisionSeed{
+		Item: item,
+		Result: QuestionResult{
+			ID:      vis.Question.ID,
+			Answer:  vis.Question.Answer,
+			Error:   vis.Question.Error,
+			Skipped: vis.Question.Skipped,
+		},
+		OK: true,
+	}
+}
+
+func (s *Server) startFingerprintBackfill() {
+	if s == nil || s.store == nil {
+		return
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		ctx, cancel := context.WithTimeout(s.ctx, 2*time.Minute)
+		defer cancel()
+		reports, samples, done, err := s.store.BackfillFingerprintIndexOnce(ctx, fpReplayBackfillStateKey, extractFingerprintSamplesFromVerdictJSON)
+		if err != nil {
+			if ctx.Err() == nil {
+				log.Printf("fingerprint replay index backfill failed: %v", err)
+			}
+			return
+		}
+		if !done && samples > 0 {
+			log.Printf("indexed %d numeric fingerprint samples across %d historical reports", samples, reports)
+		}
+	}()
 }
 
 // buildIQVerdict assembles t.Verdict.IQ from t.answers (caller holds t.mu).
@@ -987,6 +1375,11 @@ func (s *Server) shortCircuitBlocked(t *Task, q Request, selected map[string]boo
 			"answer_score": 0, "answer_max": 50, "correct": false, "note": note,
 		}
 	}
+	if want("pelican") {
+		t.Verdict.Pelican = map[string]any{
+			"status": "blocked", "has_svg": false, "has_animation": false, "note": note,
+		}
+	}
 	if want("injection") {
 		t.Verdict.Injection = map[string]any{
 			"inj": 0.0, "slope": 0.0, "r2": nil, "max_residual": nil, "cache_header": "",
@@ -1058,7 +1451,7 @@ func (s *Server) preflight(ctx context.Context, g *gateway.Client, q Request) (m
 	if timeout <= 0 || timeout > 20 {
 		timeout = 20
 	}
-	probeReq := gateway.CallRequest{Model: q.Model, Prompt: "hi", MaxTokens: 8, TimeoutSeconds: timeout, SuppressDefaultEffort: true}
+	probeReq := gateway.CallRequest{Model: q.Model, Prompt: "hi", MaxTokens: 8, Stream: g.ProtocolFor(q.Model) == "responses", TimeoutSeconds: timeout, SuppressDefaultEffort: true}
 	m, err := g.CallMessages(ctx, probeReq)
 	if err != nil {
 		if ctx.Err() == nil && isHardDeadHostError(err.Error()) {
@@ -1092,11 +1485,15 @@ func (s *Server) preflight(ctx context.Context, g *gateway.Client, q Request) (m
 			return "", "", "整单失败：上游限制仅允许官方 Codex 客户端（" + preflightGateDetail(m, nil, m) + "）"
 		}
 	}
+	preflightErr := strings.TrimSpace(m.Err)
+	if preflightErr == "" {
+		preflightErr = gateway.FriendlyError(m.Status, "", m.Attempts)
+	}
 	switch {
 	case m.Status == 401 || m.Status == 403:
-		return "", "", "整单失败：" + gateway.FriendlyError(m.Status, m.Err, m.Attempts)
+		return "", "", "整单失败：" + preflightErr
 	case m.Status == 404 && strings.Contains(strings.ToLower(m.Err), "model"):
-		return "", "", "整单失败：" + gateway.FriendlyError(m.Status, m.Err, m.Attempts)
+		return "", "", "整单失败：" + preflightErr
 	}
 	return "", "", ""
 }
@@ -1338,6 +1735,7 @@ func convEcho(text string) string {
 func (s *Server) converse(ctx context.Context, t *Task, q Request, g gateway.Client, onAnswer ...func(string, QuestionResult)) {
 	system := []gateway.SystemBlock{{Text: convSystem + "\n\n" + convWarmup(q.Model)}}
 	protocol := g.ProtocolFor(q.Model)
+	promptCacheKey := newSessionPromptCacheKey()
 	var history []gateway.ConversationMessage
 	report := conversationReport{Turns: []convTurn{}}
 	prevTotal := 0
@@ -1399,6 +1797,8 @@ func (s *Server) converse(ctx context.Context, t *Task, q Request, g gateway.Cli
 			History: append([]gateway.ConversationMessage(nil), history...), System: system}
 		if protocol == "messages" {
 			cachecheck.MarkConversation(&req)
+		} else if protocol == "responses" && promptCacheKey != "" {
+			req.PromptCacheKey = promptCacheKey
 		}
 		start := time.Now()
 		m, e := g.CallMessages(ctx, req)
@@ -1764,6 +2164,10 @@ func hasQuestionTag(tags []string, want string) bool {
 // visionResult scores the two dimensions separately: whether the image was
 // read at all (50) and whether the closing prices were summed correctly (50).
 func visionResult(item iq.Question, v QuestionResult, e error) map[string]any {
+	return visionResultFor(item, v, e, "")
+}
+
+func visionResultFor(item iq.Question, v QuestionResult, e error, model string) map[string]any {
 	v.Prompt = "" // 题面只在图上，报告里不再回显文字。
 	recognized := e == nil && v.Error == "" && !v.Skipped && iq.NumericAnswer(v.Answer)
 	seen := 0
@@ -1777,7 +2181,11 @@ func visionResult(item iq.Question, v QuestionResult, e error) map[string]any {
 	note := "识图 50 分看图片是否被接受并读出一个整数；答对 50 分按 40 根 K 线收盘价的个位数字之和判分，误差 ±2 记一半。"
 	isV2 := hasQuestionTag(item.Tags, "版式:v2-20bar-sum")
 	if isV2 {
-		note = "识图连通 50 分看图片是否被接受并读出整数；精读 50 分按 20 根 K 线收盘价之和判分（全对 50，误差 ≤2 记 40，≤5 记 25）。主分仅计识图连通性，精读归入能力实测。"
+		if integrity.RequiresVisionAccuracy(model) {
+			note = "识图连通 50 分看图片是否被接受并读出整数；精读 50 分按 20 根 K 线收盘价之和判分（全对 50，误差 ≤2 记 40，≤5 记 25）。Claude 5+ / GPT 6+ 旗舰模型两项合计（0–100）全额计入主分（权重 15）。"
+		} else {
+			note = "识图连通 50 分看图片是否被接受并读出整数；精读 50 分按 20 根 K 线收盘价之和判分（全对 50，误差 ≤2 记 40，≤5 记 25）。主分仅计识图连通性，精读归入能力实测。"
+		}
 	}
 	out := map[string]any{
 		"score": seen + answer, "max": 100,
@@ -1940,9 +2348,12 @@ func visionPlausible(m map[string]any) bool {
 }
 
 const (
-	channelTotalReason = "渠道真实度总分 100，仅计指纹、注入、工具、联网、思维链、识图连通及原厂/深度协议校验，不因模型原生推理或密图精度扣分；推理与识图精读单独展示在模型能力实测。"
-	abilityTotalReason = "本次仅检测识图与推理，按推理 62% 与识图 38% 合成能力分（满分 100）。"
-	capabilityNote     = "推理表现与 K 线精读反映模型原生能力，不计入渠道真实度总分；仅当缺少数字指纹核验且推理低于 40 分时触发异常预警。"
+	currentScoringVersion          = "2026-12-14-v12-flagship-vision"
+	channelTotalReason             = "渠道真实度总分 100，仅计指纹、注入、工具、联网、思维链、识图连通及原厂/深度协议校验，不因模型原生推理或密图精度扣分；推理与识图精读单独展示在模型能力实测。"
+	channelStrictVisionTotalReason = "渠道真实度总分 100，计入指纹、识图能力（含 K 线精读，Claude 5+ / GPT 6+ 必考）、注入、工具、联网、思维链及原厂/深度协议校验；推理表现单独展示在模型能力实测。"
+	abilityTotalReason             = "本次仅检测识图与推理，按推理 62% 与识图 38% 合成能力分（满分 100）。"
+	capabilityNote                 = "推理表现与 K 线精读反映模型原生能力，不计入渠道真实度总分；仅当缺少数字指纹核验且推理低于 40 分时触发异常预警。"
+	capabilityNoteStrictVision     = "推理表现反映模型原生能力，不计入渠道真实度总分（仅当缺少数字指纹核验且推理低于 40 分时触发异常预警）；Claude 5+ / GPT 6+ 旗舰模型的 K 线精读已计入渠道主分。"
 )
 
 // CapabilitySummary summarizes native model reasoning & chart-reading ability
@@ -2157,6 +2568,7 @@ func buildTotalFor(v Verdict, model string, selected map[string]bool) integrity.
 	}
 
 	var iqPart, visionPart integrity.Part
+	strictVision := integrity.RequiresVisionAccuracy(model)
 	if abilityOnly {
 		iqPart = integrity.Part{Key: "iq", Label: "推理表现", Applicable: want("iq"), Known: iqKnown, Points: iqPoints, MaxPoints: 100, Weight: 24}
 		visionPart = integrity.Part{Key: "vision", Label: "识图能力", Applicable: visionApply, Known: visionKnown, Points: visionPoints, MaxPoints: 100, Weight: 15}
@@ -2166,11 +2578,19 @@ func buildTotalFor(v Verdict, model string, selected map[string]bool) integrity.
 		} else {
 			iqPart = integrity.Part{Key: "iq", Label: "推理表现", Applicable: false, Known: false, Points: 0, MaxPoints: 100}
 		}
-		visionConnect := 0
-		if visionRecognized {
-			visionConnect = 1
+		if strictVision {
+			visionAcc := visionPoints
+			if !visionRecognized || penalized["vision"] {
+				visionAcc = 0
+			}
+			visionPart = integrity.Part{Key: "vision", Label: "识图能力", Applicable: visionApply, Known: visionKnown, Points: visionAcc, MaxPoints: 100, Weight: 15}
+		} else {
+			visionConnect := 0
+			if visionRecognized {
+				visionConnect = 1
+			}
+			visionPart = integrity.Part{Key: "vision", Label: "识图连通", Applicable: visionApply, Known: visionKnown, Points: visionConnect, MaxPoints: 1, Weight: 8}
 		}
-		visionPart = integrity.Part{Key: "vision", Label: "识图连通", Applicable: visionApply, Known: visionKnown, Points: visionConnect, MaxPoints: 1, Weight: 8}
 	}
 
 	parts := []integrity.Part{
@@ -2193,7 +2613,11 @@ func buildTotalFor(v Verdict, model string, selected map[string]bool) integrity.
 		total.Reason = abilityTotalReason
 	} else {
 		total.Mode = "channel"
-		total.Reason = channelTotalReason
+		if strictVision && visionApply {
+			total.Reason = channelStrictVisionTotalReason
+		} else {
+			total.Reason = channelTotalReason
+		}
 	}
 	return total
 }
@@ -2292,6 +2716,10 @@ func buildCapability(v Verdict, model string, selected map[string]bool) *Capabil
 		}
 	}
 	lowAlert := iqScore != nil && *iqScore < 40 && !iqErrored && !fpConfirmedMatch
+	capNote := capabilityNote
+	if integrity.RequiresVisionAccuracy(model) && visionScore != nil {
+		capNote = capabilityNoteStrictVision
+	}
 	return &CapabilitySummary{
 		Score:         score,
 		Max:           100,
@@ -2301,7 +2729,7 @@ func buildCapability(v Verdict, model string, selected map[string]bool) *Capabil
 		VisionRead:    visionRead,
 		VisionReadMax: visionReadMax,
 		LowAlert:      lowAlert,
-		Note:          capabilityNote,
+		Note:          capNote,
 	}
 }
 

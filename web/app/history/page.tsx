@@ -12,6 +12,8 @@ import {
   VerifyReportResponse,
 } from "@/lib/api";
 import {
+  detectVisionHiddenCheat,
+  detectVisionOCRInjection,
   effectiveClaudeDeepChecks,
   effectiveInjection,
   getAllSiteAliases,
@@ -26,6 +28,7 @@ import {
   thinkingHasStaleSignature,
 } from "@/lib/report-view";
 import { getJobControl, reconcileJobControl } from "@/lib/job-controls";
+import { resolveVerifyState, VerifyState } from "@/lib/provenance";
 import { watchResource } from "@/lib/polling";
 import ResultCards from "@/components/ResultCards";
 import ProbeTimeline from "@/components/ProbeTimeline";
@@ -33,6 +36,7 @@ import ConversationPanel from "@/components/ConversationPanel";
 import ErrorFold from "@/components/ErrorFold";
 import ReportShare from "@/components/ReportShare";
 import ReportStage, { ProvenanceBanner } from "@/components/ReportStage";
+import RetryFailedBar from "@/components/RetryFailedBar";
 import Icon from "@/components/Icon";
 import { formatLocaleDate, formatLocaleNumber, Lang, useI18n } from "@/lib/i18n";
 import { formatCompactTokens, formatTokenTotal } from "@/lib/token-usage";
@@ -88,11 +92,21 @@ function summarizeReportForPK(
   const fp = resolveFingerprintState(rep.model || "", v.fingerprint);
   const effInj = effectiveInjection(v.injection);
   const presented = v.total
-    ? presentedTotal(v.total.score, v.total.parts, fp, v.anticheat, effInj)
+    ? presentedTotal(v.total.score, v.total.parts, fp, v.anticheat, effInj, {
+        model: rep.model || "",
+        vision: v.vision,
+        mode: v.total.mode,
+      })
     : null;
   const score = presented ? Math.round(presented.score) : null;
-  const rv = reportVerdict(v, fp);
-  const cheated = Boolean(v.anticheat?.detected || v.thinking?.sig_forged || v.thinking?.replay_confessed);
+  const rv = reportVerdict(v, fp, rep.model || "");
+  const cheated = Boolean(
+    v.anticheat?.detected ||
+      v.thinking?.sig_forged ||
+      v.thinking?.replay_confessed ||
+      detectVisionOCRInjection(v.vision) ||
+      detectVisionHiddenCheat(v.vision),
+  );
   const channelHeadline = cheated
     ? tr("检测到针对性作假")
     : !rv
@@ -406,6 +420,88 @@ function PKCompareModal({
   );
 }
 
+const REPORT_INDEX_PAGE = 10;
+
+type ReportFilterMode = "all" | "flagged" | "aliased";
+
+function CompactReportLookup({
+  onOpenReport,
+}: {
+  onOpenReport: (reportId: string) => void;
+}) {
+  const { t: tr } = useI18n();
+  const [open, setOpen] = useState(false);
+  const [entry, setEntry] = useState("");
+  const [entryError, setEntryError] = useState("");
+
+  if (!open) {
+    return (
+      <button
+        type="button"
+        className="report-lookup-toggle"
+        aria-expanded="false"
+        onClick={() => {
+          setOpen(true);
+          setEntry("");
+          setEntryError("");
+        }}
+      >
+        <Icon name="search" width="13" height="13" />
+        <span>{tr("查其他 ID")}</span>
+      </button>
+    );
+  }
+
+  return (
+    <div className="report-lookup-inline">
+      <form
+        className="report-lookup is-compact"
+        aria-label={tr("按检测 ID 查看")}
+        onSubmit={(e) => {
+          e.preventDefault();
+          const parsed = parseReportID(entry);
+          if (!parsed) {
+            setEntryError(tr("请填写完整的 32 位检测 ID 或报告链接"));
+            return;
+          }
+          setEntryError("");
+          setOpen(false);
+          onOpenReport(parsed);
+        }}
+      >
+        <label className="sr-only" htmlFor="report-id">
+          {tr("检测 ID 或报告链接")}
+        </label>
+        <input
+          id="report-id"
+          value={entry}
+          onChange={(e) => setEntry(e.target.value)}
+          placeholder={tr("粘贴检测 ID 或报告链接")}
+          spellCheck={false}
+          autoFocus
+        />
+        <button className="btn-primary" type="submit">
+          {tr("查看报告")}
+        </button>
+        <button
+          type="button"
+          className="report-lookup-close"
+          aria-label={tr("关闭")}
+          title={tr("关闭")}
+          onClick={() => {
+            setOpen(false);
+            setEntry("");
+            setEntryError("");
+          }}
+        >
+          <Icon name="close" width="13" height="13" />
+        </button>
+      </form>
+      {entryError && <ErrorFold text={entryError} compact />}
+    </div>
+  );
+}
+
 function ReportIndex() {
   const { t: tr, lang, locale } = useI18n();
   const [items, setItems] = useState<HistorySummary[] | null>(null);
@@ -417,6 +513,11 @@ function ReportIndex() {
   const [pkLoading, setPkLoading] = useState(false);
   const [pkError, setPkError] = useState("");
   const [pkReports, setPkReports] = useState<[SavedReport, SavedReport] | null>(null);
+  const [modelQuery, setModelQuery] = useState("");
+  const [filterMode, setFilterMode] = useState<ReportFilterMode>("all");
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [moreError, setMoreError] = useState("");
 
   useEffect(() => {
     setAliases(getAllSiteAliases());
@@ -425,10 +526,15 @@ function ReportIndex() {
   useEffect(() => {
     const controller = new AbortController();
     setError("");
+    setMoreError("");
     setItems(null);
-    getHistory(12, undefined, controller.signal)
+    setHasMore(false);
+    getHistory(REPORT_INDEX_PAGE, undefined, controller.signal)
       .then((rows) => {
-        if (!controller.signal.aborted) setItems(rows);
+        if (!controller.signal.aborted) {
+          setItems(rows);
+          setHasMore(rows.length === REPORT_INDEX_PAGE);
+        }
       })
       .catch((err) => {
         if (controller.signal.aborted || (err as { name?: string })?.name === "AbortError") return;
@@ -439,6 +545,26 @@ function ReportIndex() {
       controller.abort();
     };
   }, [reload]);
+
+  async function loadMore() {
+    if (loadingMore || !items?.length) return;
+    setLoadingMore(true);
+    setMoreError("");
+    try {
+      const page = await getHistory(REPORT_INDEX_PAGE, items[items.length - 1].id);
+      setItems((prev) => {
+        const list = prev || [];
+        const ids = new Set(list.map((x) => x.id));
+        return [...list, ...page.filter((x) => !ids.has(x.id))];
+      });
+      setHasMore(page.length === REPORT_INDEX_PAGE);
+    } catch (err) {
+      if ((err as { name?: string })?.name === "AbortError") return;
+      setMoreError((err as Error)?.message || tr("加载更多记录失败"));
+    } finally {
+      setLoadingMore(false);
+    }
+  }
 
   function togglePK(reportId: string) {
     setPkIds((prev) => {
@@ -468,6 +594,30 @@ function ReportIndex() {
   }
 
   const rows = (items || []).filter((row) => (row.total_score ?? row.iq_score) !== 0 || row.anticheat_detected);
+  const isFlaggedRow = (row: HistorySummary) => {
+    const score = row.total_score ?? row.iq_score;
+    return Boolean(row.anticheat_detected || (score != null && score < 60));
+  };
+  const isAliasedRow = (row: HistorySummary) => Boolean(aliases[row.report_id.toLowerCase()]);
+  const flaggedCount = rows.filter(isFlaggedRow).length;
+  const aliasedCount = rows.filter(isAliasedRow).length;
+  const modeRows =
+    filterMode === "flagged"
+      ? rows.filter(isFlaggedRow)
+      : filterMode === "aliased"
+        ? rows.filter(isAliasedRow)
+        : rows;
+  const normalizedQuery = modelQuery.trim().toLowerCase();
+  const filteredRows = normalizedQuery
+    ? modeRows.filter((row) => {
+        const alias = aliases[row.report_id.toLowerCase()] || "";
+        return (
+          row.model.toLowerCase().includes(normalizedQuery) ||
+          alias.toLowerCase().includes(normalizedQuery)
+        );
+      })
+    : modeRows;
+  const hasActiveFilter = Boolean(normalizedQuery) || filterMode !== "all";
   const loading = items === null && !error;
   return (
     <section
@@ -475,6 +625,60 @@ function ReportIndex() {
       aria-label={tr("最近检测")}
       aria-busy={loading ? "true" : undefined}
     >
+      {!loading && !error && rows.length > 0 && (
+        <>
+          <div className="report-index-filter">
+            <Icon name="search" width="15" height="15" className="report-index-filter-icon" />
+            <input
+              type="search"
+              value={modelQuery}
+              onChange={(e) => setModelQuery(e.target.value)}
+              aria-label={tr("按模型名筛选")}
+              placeholder={tr("按模型名或站点备注筛选…")}
+              spellCheck={false}
+            />
+            {hasActiveFilter ? (
+              <>
+                <span className="report-index-filter-count">
+                  {filteredRows.length} / {rows.length}
+                </span>
+                <button
+                  type="button"
+                  className="report-index-search-clear"
+                  aria-label={tr("清除筛选")}
+                  title={tr("清除筛选")}
+                  onClick={() => {
+                    setModelQuery("");
+                    setFilterMode("all");
+                  }}
+                >
+                  <Icon name="close" width="13" height="13" />
+                </button>
+              </>
+            ) : null}
+          </div>
+          <div className="report-index-pills" role="group" aria-label={tr("筛选报告状态")}>
+            {(
+              [
+                ["all", "全部", rows.length],
+                ["flagged", "疑似掺水·低分", flaggedCount],
+                ["aliased", "已备注", aliasedCount],
+              ] as const
+            ).map(([modeKey, label, count]) => (
+              <button
+                key={modeKey}
+                type="button"
+                className={"report-filter-pill is-pill" + (filterMode === modeKey ? " is-active" : "")}
+                aria-pressed={filterMode === modeKey}
+                onClick={() => setFilterMode(modeKey)}
+              >
+                <span>{tr(label)}</span>
+                <small>{count}</small>
+              </button>
+            ))}
+          </div>
+        </>
+      )}
       {!loading && !error && rows.length >= 2 && (
         <div className="pk-toolbar" data-active={pkIds.length > 0 ? "true" : "false"}>
           <span className="pk-toolbar-hint">
@@ -522,9 +726,51 @@ function ReportIndex() {
             {tr("新建检测")}
           </Link>
         </div>
+      ) : filteredRows.length === 0 ? (
+        <div className="report-index-empty is-filter-empty">
+          <Icon name="search" width="20" height="20" />
+          <div>
+            <strong>{tr("没有匹配的检测记录")}</strong>
+            <p className="muted">
+              {hasMore
+                ? tr("当前已加载 {n} 条记录内未找到匹配项，可继续加载更早记录", { n: rows.length })
+                : tr("当前已加载列表内未找到包含该关键词的模型")}
+            </p>
+          </div>
+          <div className="report-index-empty-actions">
+            {hasMore && (
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={loadingMore}
+                onClick={() => void loadMore()}
+              >
+                {loadingMore ? tr("加载中…") : tr("继续加载更早记录")}
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => {
+                setModelQuery("");
+                setFilterMode("all");
+              }}
+            >
+              {tr("清除筛选")}
+            </button>
+          </div>
+        </div>
       ) : (
-        rows.map((row) => {
+        filteredRows.map((row) => {
           const score = row.total_score ?? row.iq_score;
+          const scoreTone =
+            row.anticheat_detected || (score != null && score < 60)
+              ? "bad"
+              : score == null
+                ? "muted"
+                : score >= 85
+                  ? "ok"
+                  : "warn";
           const alias = aliases[row.report_id.toLowerCase()] || "";
           const checked = pkIds.includes(row.report_id);
           return (
@@ -540,7 +786,9 @@ function ReportIndex() {
                 <span>{checked ? "✓" : "PK"}</span>
               </button>
               <Link href={reportPath(row.report_id)} prefetch={false}>
-                <b>{score == null ? "—" : score}</b>
+                <b className="report-index-score is-pill" data-tone={scoreTone}>
+                  {score == null ? "—" : score}
+                </b>
                 <span className="report-index-model">
                   {row.model}
                   {alias ? <em className="report-index-alias is-pill">{alias}</em> : null}
@@ -570,6 +818,20 @@ function ReportIndex() {
           );
         })
       )}
+      {moreError && <ErrorFold text={moreError} compact />}
+      {!loading && !error && hasMore && filteredRows.length > 0 && (
+        <div className="report-index-more">
+          <button
+            type="button"
+            className="btn-secondary report-load-more-btn"
+            disabled={loadingMore}
+            aria-busy={loadingMore}
+            onClick={() => void loadMore()}
+          >
+            {loadingMore ? tr("加载中…") : tr("加载更多")}
+          </button>
+        </div>
+      )}
       {pkOpen && (
         <PKCompareModal
           reports={pkReports}
@@ -598,7 +860,7 @@ function HistoryDetailInner() {
   const [reload, setReload] = useState(0);
   const [siteAlias, setSiteAliasState] = useState("");
   const [certModalOpen, setCertModalOpen] = useState(false);
-  const [verifyState, setVerifyState] = useState<"idle" | "loading" | "verified" | "tampered" | "error">("idle");
+  const [verifyState, setVerifyState] = useState<VerifyState>("idle");
   const [verifyData, setVerifyData] = useState<VerifyReportResponse | null>(null);
   const [verifyErr, setVerifyErr] = useState("");
 
@@ -678,9 +940,7 @@ function HistoryDetailInner() {
       .then((res) => {
         if (controller.signal.aborted) return;
         setVerifyData(res);
-        if (res.tampered) setVerifyState("tampered");
-        else if (res.verified) setVerifyState("verified");
-        else setVerifyState("tampered");
+        setVerifyState(resolveVerifyState(res));
       })
       .catch((err) => {
         if (controller.signal.aborted || (err as { name?: string })?.name === "AbortError") return;
@@ -720,6 +980,8 @@ function HistoryDetailInner() {
     }
   }, [data]);
 
+  const triggerReload = useCallback(() => setReload((n) => n + 1), []);
+
   if (loadedID !== id) return <ReportBoot />;
   const reportUsage = data?.verdict_json?.usage;
   const resolvedCert = data?.cert ?? (verifyData?.cert_no && verifyData?.sig && verifyData?.verify_url
@@ -733,43 +995,71 @@ function HistoryDetailInner() {
       }
     : null);
 
+  const isActive = Boolean(data && ["queued", "running"].includes(data.status));
+  const failedProbesCount = data
+    ? (data.probes || []).filter((p) => p.status === "error" || p.status === "cancelled").length
+    : 0;
+
   return (
     <div className="page-shell history-page">
-      <section className="hero-card">
-        <div className="section-heading">
-          <div>
-            <span className="step">{tr("报告")}</span>
-            <h2>{tr("按检测 ID 查看")}</h2>
+      <section className={"hero-card" + (data ? " is-report-loaded" : "")}>
+        {data ? (
+          <div className="report-lookup-bar">
+            <Link href="/history" className="report-back-link">
+              <Icon name="chevron" width="14" height="14" className="report-back-icon" />
+              <span>{tr("全站报告")}</span>
+            </Link>
+            <div className="report-header-actions">
+              {data.model && (
+                <Link
+                  href={"/?model=" + encodeURIComponent(data.model)}
+                  className="report-retest-link"
+                >
+                  <Icon name="refresh" width="13" height="13" />
+                  <span>{tr("再测此模型")}</span>
+                </Link>
+              )}
+              <CompactReportLookup onOpenReport={(parsed) => router.push(reportPath(parsed))} />
+            </div>
           </div>
-          <span className="muted">{tr("全站报告")}</span>
-        </div>
-        <form
-          className="report-lookup"
-          onSubmit={(e) => {
-            e.preventDefault();
-            const parsed = parseReportID(entry);
-            if (!parsed) {
-              setEntryError(tr("请填写完整的 32 位检测 ID 或报告链接"));
-              return;
-            }
-            setEntryError("");
-            router.push(reportPath(parsed));
-          }}
-        >
-          <label className="sr-only" htmlFor="report-id">
-            {tr("检测 ID 或报告链接")}
-          </label>
-          <input
-            id="report-id"
-            value={entry}
-            onChange={(e) => setEntry(e.target.value)}
-            placeholder={tr("粘贴检测 ID 或报告链接")}
-            spellCheck={false}
-          />
-          <button className="btn-primary" type="submit">
-            {tr("查看报告")}
-          </button>
-        </form>
+        ) : (
+          <>
+            <div className="section-heading">
+              <div>
+                <span className="step">{tr("报告")}</span>
+                <h2>{tr("按检测 ID 查看")}</h2>
+              </div>
+              <span className="muted">{tr("全站报告")}</span>
+            </div>
+            <form
+              className="report-lookup"
+              onSubmit={(e) => {
+                e.preventDefault();
+                const parsed = parseReportID(entry);
+                if (!parsed) {
+                  setEntryError(tr("请填写完整的 32 位检测 ID 或报告链接"));
+                  return;
+                }
+                setEntryError("");
+                router.push(reportPath(parsed));
+              }}
+            >
+              <label className="sr-only" htmlFor="report-id">
+                {tr("检测 ID 或报告链接")}
+              </label>
+              <input
+                id="report-id"
+                value={entry}
+                onChange={(e) => setEntry(e.target.value)}
+                placeholder={tr("粘贴检测 ID 或报告链接")}
+                spellCheck={false}
+              />
+              <button className="btn-primary" type="submit">
+                {tr("查看报告")}
+              </button>
+            </form>
+          </>
+        )}
         {entryError && <ErrorFold text={entryError} />}
         {data ? (
           <div className="report-title-row">
@@ -825,18 +1115,6 @@ function HistoryDetailInner() {
             onModalOpenChange={setCertModalOpen}
           />
         )}
-        {data && (
-          <div className="report-actions">
-            <button
-              type="button"
-              className="btn-secondary"
-              onClick={exportJSON}
-            >
-              <Icon name="fileText" width="16" height="16" />
-              <span>{tr("导出报告")}</span>
-            </button>
-          </div>
-        )}
         {!data && !error && !loading && <ReportIndex />}
         {error && (
           <div className="report-load-error">
@@ -856,29 +1134,59 @@ function HistoryDetailInner() {
           verifySig={verifySig}
         />
       )}
+      {data && !isActive && failedProbesCount > 0 && (
+        <RetryFailedBar
+          reportId={data.report_id}
+          failedCount={failedProbesCount}
+          onRetried={triggerReload}
+          placement="banner"
+        />
+      )}
+      {data && isActive && (
+        <ProbeTimeline
+          probes={data.probes || []}
+          status={data.status}
+          timing={data.verdict_json?.timing}
+        >
+          <ConversationPanel data={data.verdict_json?.conversation} />
+        </ProbeTimeline>
+      )}
       {data && (
         <ResultCards
           verdict={data.verdict_json}
           model={data.model}
-          loading={["running", "queued"].includes(data.status)}
+          loading={isActive}
+          collapsePendingSkeletons={isActive}
           showCache={data.probes?.some((p) => p.id === "cache")}
           probes={data.probes}
           progress={{
             done: (data.probes || []).filter((p) => !["queued", "running"].includes(p.status)).length,
             total: (data.probes || []).length,
           }}
+          timing={data.verdict_json?.timing}
           reportId={data.report_id}
           createdAt={data.created_at}
           cert={resolvedCert}
           siteAlias={siteAlias}
           onOpenCertModal={() => setCertModalOpen(true)}
+          compactQuickActions
         />
       )}
-      {data && (
+      {data && !isActive && (
         <ProbeTimeline
           probes={data.probes || []}
           status={data.status}
           timing={data.verdict_json?.timing}
+          retrySlot={
+            failedProbesCount > 0 ? (
+              <RetryFailedBar
+                reportId={data.report_id}
+                failedCount={failedProbesCount}
+                onRetried={triggerReload}
+                placement="timeline"
+              />
+            ) : null
+          }
         >
           <ConversationPanel data={data.verdict_json?.conversation} />
         </ProbeTimeline>

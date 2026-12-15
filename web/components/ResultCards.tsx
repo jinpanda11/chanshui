@@ -6,11 +6,15 @@ import ConversationPanel, { trConvReason } from "@/components/ConversationPanel"
 import ErrorFold from "@/components/ErrorFold";
 import Hint from "@/components/Hint";
 import Icon from "@/components/Icon";
+import PelicanDeck from "@/components/PelicanDeck";
 import ScoreHero from "@/components/ScoreHero";
+import type { DetectionTiming } from "@/components/ElapsedTime";
 import {
+  antiCheatCodeMeta,
   effectiveClaudeDeepChecks,
   effectiveInjection,
   formatSigAgeParts,
+  isUnscoredAntiCheatSignal,
   modelFamily,
   presentedTotal,
   probabilityVisible,
@@ -45,6 +49,14 @@ function trAntiCheatSummary(summary: string, tr: Translator): string {
   }
   const m2 = summary.match(/^目标域名命中已确认针对本站作假规则（(.+)），未发起上游请求，直接按 0 分处置。$/);
   if (m2) return tr("目标域名命中已确认针对本站作假规则（{host}），未发起上游请求，直接按 0 分处置。", { host: m2[1] });
+  const m3 = summary.match(/^检测到 (\d+) 项鹈鹕画图作假证据（(.+)），鹈鹕画图不计入渠道总分，仅作证据展示。$/);
+  if (m3) {
+    const titles = m3[2]
+      .split("、")
+      .map((item) => tr(item.trim()))
+      .join(", ");
+    return tr("检测到 {n} 项鹈鹕画图作假证据（{titles}），鹈鹕画图不计入渠道总分，仅作证据展示。", { n: m3[1], titles });
+  }
   return tr(summary);
 }
 
@@ -161,11 +173,27 @@ function trKnowledgeGap(text: string, tr: Translator): string {
 function trKnowledgeSuspect(text: string, tr: Translator): string {
   const m = text.match(/^答对了 (\d+) 天前的事件（(.+)），疑似联网$/);
   if (m) return tr("答对了 {days} 天前的事件（{event}），疑似联网", { days: m[1], event: m[2] });
+  const live = text.match(/^命中昨日（([0-9-]+)）BTC\/ETH 实时日线四价（误差 ≤1\.5%），疑似偷偷联网$/);
+  if (live) return tr("命中昨日（{date}）BTC/ETH 实时日线四价（误差 ≤1.5%），疑似偷偷联网", { date: live[1] });
+  return tr(text);
+}
+
+function trKnowledgeEvent(event: string, tr: Translator): string {
+  if (event === "昨日 BTC/ETH 日线四价诱饵") return tr("昨日 BTC/ETH 日线四价诱饵");
+  return event;
+}
+
+function trKnowledgeBaseline(text: string, tr: Translator): string {
+  const m = text.match(/^实测知识上界早于该型号常见基线（预期 ≥ ([0-9-]+)），疑似降代或套壳旧模型$/);
+  if (m) return tr("实测知识上界早于该型号常见基线（预期 ≥ {date}），疑似降代或套壳旧模型", { date: m[1] });
   return tr(text);
 }
 
 function trKnowledgeReason(reason: string, tr: Translator): string {
   if (!reason) return "";
+  const isSuspect = (s: string) =>
+    /^答对了 (\d+) 天前的事件（(.+)），疑似联网$/.test(s) ||
+    /^命中昨日（([0-9-]+)）BTC\/ETH 实时日线四价（误差 ≤1\.5%），疑似偷偷联网$/.test(s);
   const segs = reason
     .split(/(?<=。)\s*/)
     .map((s) => s.trim())
@@ -173,7 +201,9 @@ function trKnowledgeReason(reason: string, tr: Translator): string {
   if (segs.length <= 1) {
     const clean = reason.replace(/。$/, "");
     if (/^有 (\d+) 题结果对不上，未用它们移动边界$/.test(clean)) return trKnowledgeGap(clean, tr);
-    if (/^答对了 (\d+) 天前的事件（(.+)），疑似联网$/.test(clean)) return trKnowledgeSuspect(clean, tr);
+    if (isSuspect(clean)) return trKnowledgeSuspect(clean, tr);
+    if (/^实测知识上界早于该型号常见基线（预期 ≥ ([0-9-]+)），疑似降代或套壳旧模型$/.test(clean))
+      return trKnowledgeBaseline(clean, tr);
     return tr(reason);
   }
   const endSentence = (s: string) =>
@@ -181,7 +211,9 @@ function trKnowledgeReason(reason: string, tr: Translator): string {
   const mapped = segs.map((seg) => {
     const clean = seg.replace(/。$/, "");
     if (/^有 (\d+) 题结果对不上，未用它们移动边界$/.test(clean)) return endSentence(trKnowledgeGap(clean, tr));
-    if (/^答对了 (\d+) 天前的事件（(.+)），疑似联网$/.test(clean)) return endSentence(trKnowledgeSuspect(clean, tr));
+    if (isSuspect(clean)) return endSentence(trKnowledgeSuspect(clean, tr));
+    if (/^实测知识上界早于该型号常见基线（预期 ≥ ([0-9-]+)），疑似降代或套壳旧模型$/.test(clean))
+      return endSentence(trKnowledgeBaseline(clean, tr));
     return tr(seg);
   });
   return mapped.every((m, idx) => m === segs[idx]) ? reason : mapped.join(" ");
@@ -302,6 +334,8 @@ function trInflationStatus(status: string | undefined, tr: Translator): { text: 
   switch (status) {
     case "normal":
       return { text: tr("正常"), cls: "good" };
+    case "unattributed_reasoning":
+      return { text: tr("含未拆分思考"), cls: "muted" };
     case "elevated":
       return { text: tr("偏高"), cls: "warn" };
     case "inflated":
@@ -338,6 +372,9 @@ function trInflationReason(ti: TokenInflationVerdict, tr: Translator): string {
     }
     if (ti.status === "normal") {
       return tr("输入标定增量 {inPct}，输出回声守恒 {outPct}；多轮守恒校验在正常范围内（暂不计分）。", { inPct, outPct });
+    }
+    if (ti.status === "unattributed_reasoning") {
+      return tr("输入标定增量 {inPct}，输出回声守恒 {outPct}；接口未拆分隐藏思考，已按正常免误报（暂不计分）。", { inPct, outPct });
     }
     return tr(reason);
   }
@@ -386,7 +423,7 @@ function CardTitle({ title, label, text }: { title: string; label?: string; text
   return (
     <div className="rc-title">
       <h3>{tr(title)}</h3>
-      {text ? <Hint label={label || title} text={text} /> : null}
+      {text ? <Hint label={tr(label || title)} text={text} /> : null}
     </div>
   );
 }
@@ -447,6 +484,7 @@ const ANTICHEAT_SECTION_LABEL: Record<string, string> = {
   forcecache: "强制缓存",
   iq: "推理表现",
   vision: "识图能力",
+  pelican: "鹈鹕画图",
   tools: "工具调用",
   web: "联网检测",
   gpt_official: "GPT 官方协议",
@@ -466,9 +504,10 @@ function tamperView(t: { tamper_rejected?: boolean; tamper_status?: number }, tr
 }
 
 function knowledgeMark(row: { kind?: string; ok: boolean; unsure: boolean; error?: string }, tr: (source: string) => string) {
-  if (row.kind === "know" || (row.ok && row.kind !== "wrong" && row.kind !== "error" && row.kind !== "invalid")) {
+  if (row.kind === "know" || (row.ok && row.kind !== "wrong" && row.kind !== "error" && row.kind !== "invalid" && row.kind !== "refused")) {
     return { text: tr("知道"), cls: "good" };
   }
+  if (row.kind === "refused") return { text: tr("拒答"), cls: "muted" };
   if (row.kind === "wrong" || (!row.ok && !row.unsure && !row.error && row.kind !== "unknown")) {
     return { text: tr("答错"), cls: "warn" };
   }
@@ -496,26 +535,32 @@ export default function ResultCards({
   verdict: v,
   model,
   loading = false,
+  collapsePendingSkeletons = false,
   showCache = false,
   probes,
   progress,
+  timing,
   reportId,
   createdAt,
   cert,
   siteAlias,
   onOpenCertModal,
+  compactQuickActions = false,
 }: {
   verdict: DetectVerdict;
   model?: string;
   loading?: boolean;
+  collapsePendingSkeletons?: boolean;
   showCache?: boolean;
   probes?: Probe[];
   progress?: { done: number; total: number };
+  timing?: DetectionTiming;
   reportId?: string;
   createdAt?: string;
   cert?: CertMeta | null;
   siteAlias?: string;
   onOpenCertModal?: () => void;
+  compactQuickActions?: boolean;
 }) {
   const { t: tr, lang, locale } = useI18n();
   const resultsRef = useRef<HTMLDivElement>(null);
@@ -591,32 +636,37 @@ export default function ResultCards({
         ...v,
         total: {
           ...v.total,
-          ...presentedTotal(v.total.score, v.total.parts, fpState, v.anticheat, effInj),
+          ...presentedTotal(v.total.score, v.total.parts, fpState, v.anticheat, effInj, {
+            model: model || "",
+            vision: v.vision,
+            mode: v.total.mode,
+          }),
         },
       }
     : v;
   const anticheat = v.anticheat;
   const sectionSet = v.sections && v.sections.length > 0 ? new Set(v.sections) : null;
+  const collapseEmpty = collapsePendingSkeletons && loading;
   const wantSection = (id: string) => !sectionSet || sectionSet.has(id);
-  const showFingerprint = wantSection("fingerprint") || Boolean(f);
-  const showInjection = wantSection("injection") || Boolean(a);
-  const showThinking = claude && (wantSection("thinking") || Boolean(t));
+  const showFingerprint = collapseEmpty ? Boolean(f) : wantSection("fingerprint") || Boolean(f);
+  const showInjection = collapseEmpty ? Boolean(a) : wantSection("injection") || Boolean(a);
+  const showThinking = claude && (collapseEmpty ? Boolean(t) : wantSection("thinking") || Boolean(t));
   const showStrictness = claude && strictChecks.length > 0;
   const showClaudeDeep = claude && Boolean(v.claude_deep);
   const showDeepSeekOfficial =
     Boolean(dso) ||
-    (deepseek && (!sectionSet || sectionSet.has("deepseek_official")) && loading);
+    (!collapseEmpty && deepseek && (!sectionSet || sectionSet.has("deepseek_official")) && loading);
   const showKimiKVV =
     Boolean(kvv) ||
-    (kimi && (!sectionSet || sectionSet.has("kimi_kvv")) && loading);
+    (!collapseEmpty && kimi && (!sectionSet || sectionSet.has("kimi_kvv")) && loading);
   const showGPTOfficial =
     Boolean(gpo) ||
-    (gpt && (!sectionSet || sectionSet.has("gpt_official")) && loading);
+    (!collapseEmpty && gpt && (!sectionSet || sectionSet.has("gpt_official")) && loading);
   const hasInflationProbe = Boolean(probes?.some((p) => p.id === "token_inflation"));
   const showTokenInflation =
     Boolean(inflation) ||
-    (hasInflationProbe && loading) ||
-    (Boolean(sectionSet?.has("token_inflation")) && loading);
+    (!collapseEmpty && hasInflationProbe && loading) ||
+    (!collapseEmpty && Boolean(sectionSet?.has("token_inflation")) && loading);
   const showIntegrity = !v.total && Boolean(integrity) && !sectionSet;
   const showIdentityGroup =
     showFingerprint ||
@@ -629,12 +679,18 @@ export default function ResultCards({
     showKimiKVV ||
     showGPTOfficial ||
     showTokenInflation;
-  const showIQ = wantSection("iq") || Boolean(q);
-  const showVision = Boolean(vision) || (wantSection("vision") && loading);
-  const showTools = wantSection("tools") || Boolean(v.tools);
-  const showWeb = wantSection("web") || Boolean(v.web);
-  const showKnowledge = wantSection("knowledge") || Boolean(knowledge);
-  const showAbilityGroup = showIQ || showVision || showTools || showWeb || showKnowledge;
+  const showIQ = collapseEmpty ? Boolean(q) : wantSection("iq") || Boolean(q);
+  const showVision = Boolean(vision) || (!collapseEmpty && wantSection("vision") && loading);
+  const hasPelicanProbe = Boolean(probes?.some((p) => p.id === "pelican"));
+  const showPelican =
+    Boolean(v.pelican) ||
+    (!collapseEmpty && hasPelicanProbe && loading) ||
+    (!collapseEmpty && Boolean(sectionSet?.has("pelican")) && loading);
+  const showTools = collapseEmpty ? Boolean(v.tools) : wantSection("tools") || Boolean(v.tools);
+  const showWeb = collapseEmpty ? Boolean(v.web) : wantSection("web") || Boolean(v.web);
+  const showKnowledge = collapseEmpty ? Boolean(knowledge) : wantSection("knowledge") || Boolean(knowledge);
+  const showAbilityGroup = showIQ || showVision || showPelican || showTools || showWeb || showKnowledge;
+  const showCacheCard = collapseEmpty ? Boolean(cache) : showCache || Boolean(cache);
   function toggleAllDetails() {
     const next = !allExpanded;
     setAllExpanded(next);
@@ -649,19 +705,24 @@ export default function ResultCards({
       ref={resultsRef}
       className={"results " + (loading ? "results-loading" : "results-settled")}
     >
-      <ScoreHero
-        verdict={scored}
-        fp={fpState}
-        claude={claude}
-        loading={loading}
-        progress={progress}
-        reportId={reportId}
-        model={model}
-        createdAt={createdAt}
-        cert={cert}
-        siteAlias={siteAlias}
-        onOpenCertModal={onOpenCertModal}
-      />
+      {(!collapseEmpty || Boolean(scored.total)) && (
+        <ScoreHero
+          verdict={scored}
+          fp={fpState}
+          claude={claude}
+          loading={loading}
+          progress={progress}
+          probes={probes}
+          timing={timing}
+          reportId={reportId}
+          model={model}
+          createdAt={createdAt}
+          cert={cert}
+          siteAlias={siteAlias}
+          onOpenCertModal={onOpenCertModal}
+          compactQuickActions={compactQuickActions}
+        />
+      )}
       {!loading && (showIdentityGroup || showAbilityGroup) && (
         <div className="results-disclosure-bar">
           <button
@@ -676,7 +737,7 @@ export default function ResultCards({
         </div>
       )}
       {anticheat?.detected && (anticheat.signals?.length ?? 0) > 0 && (
-        <section className="result-card anticheat-card" aria-labelledby="anticheat-title">
+        <section id="card-anticheat" className="result-card anticheat-card" aria-labelledby="anticheat-title">
           <div className="rc-head">
             <div className="rc-title">
               <h3 id="anticheat-title">{tr("反作弊实锤证据")}</h3>
@@ -685,22 +746,49 @@ export default function ResultCards({
           </div>
           {anticheat.summary && <p className="muted">{trAntiCheatSummary(anticheat.summary, tr)}</p>}
           <ul className="ac-signals">
-            {anticheat.signals.map((sig) => (
-              <li key={sig.code}>
-                <div className="ac-signal-head">
-                  <span className="ac-section">{tr(ANTICHEAT_SECTION_LABEL[sig.section] || sig.section)}</span>
-                  <strong>{tr(sig.title)}</strong>
-                </div>
-                <p>{translateError(sig.detail, tr)}</p>
-              </li>
-            ))}
+            {anticheat.signals.map((sig) => {
+              const meta = antiCheatCodeMeta(sig.code);
+              const rawTitle = sig.title || meta?.label || sig.code;
+              const translatedTitle = tr(rawTitle);
+              const displayTitle =
+                lang !== "zh" &&
+                lang !== "zh-Hant" &&
+                translatedTitle === rawTitle &&
+                meta?.label &&
+                /[\u4e00-\u9fff]/.test(rawTitle)
+                  ? tr(meta.label)
+                  : translatedTitle;
+              return (
+                <li key={sig.code} data-ac-code={sig.code}>
+                  <div className="ac-signal-head" title={meta ? tr(meta.tip) : undefined}>
+                    <span className="ac-section">{tr(ANTICHEAT_SECTION_LABEL[sig.section] || sig.section)}</span>
+                    <strong>{displayTitle}</strong>
+                    {meta && (
+                      <span
+                        className="ac-tier is-pill"
+                        data-tier={meta.tier}
+                        title={tr(meta.tip)}
+                      >
+                        {meta.tier === "B" ? tr("实锤 Tier-B") : tr("异常")}
+                      </span>
+                    )}
+                    {isUnscoredAntiCheatSignal(sig) && (
+                      <span className="ac-unscored is-pill" data-unscored="1">
+                        {tr("仅证据·不计分")}
+                      </span>
+                    )}
+                  </div>
+                  <p>{translateError(sig.detail, tr)}</p>
+                </li>
+              );
+            })}
           </ul>
         </section>
       )}
       {showIdentityGroup && (
       <Group id="group-identity" title="身份与渠道">
       {showFingerprint && (
-      <section className={"result-card" + (diluted ? " fingerprint-bad" : "")}>
+      <section id="card-fingerprint" className={"result-card" + (diluted ? " fingerprint-bad" : "")}>
         <div className="rc-head">
           <CardTitle title="模型指纹归因" label="指纹归因说明" text={trNote(f?.note, tr)} />
           <span className="rc-score">
@@ -825,7 +913,7 @@ export default function ResultCards({
       </section>
       )}
       {showInjection && (
-      <section className="result-card">
+      <section id="card-injection" className="result-card">
         <div className="rc-head">
           <CardTitle
             title="注入大小"
@@ -962,7 +1050,7 @@ export default function ResultCards({
                     </tr>
                   </thead>
                   <tbody>
-                    {a.points.map((p, index) => {
+                    {(a.points ?? []).map((p, index) => {
                       const cacheHit = (p.write ?? 0) > 0 ? p.write! : (p.read ?? 0) > 0 ? p.read! : 0;
                       const hitTip =
                         (p.write ?? 0) > 0
@@ -1009,7 +1097,7 @@ export default function ResultCards({
       </section>
       )}
       {showIntegrity && integrity && (
-        <section className="result-card integrity-card">
+        <section id="card-integrity" className="result-card integrity-card">
           <div className="rc-head">
             <CardTitle title="接口完整性" label="接口完整性说明" text="只评价协议和证据链，不代表模型智力。未支持或缺字段会降低覆盖率，不会伪判为失败。" />
           </div>
@@ -1034,7 +1122,7 @@ export default function ResultCards({
         </section>
       )}
       {showThinking && (
-        <section className="result-card">
+        <section id="card-thinking" className="result-card">
           <div className="rc-head">
             <h3>{tr("思维链回传")}</h3>
             <span className="rc-score">
@@ -1153,7 +1241,7 @@ export default function ResultCards({
         </section>
       )}
       {claude && strictChecks.length > 0 && (
-        <section className="result-card">
+        <section id="card-strictness" className="result-card">
           <div className="rc-head">
             <CardTitle
               title="协议校验"
@@ -1193,7 +1281,7 @@ export default function ResultCards({
       {claude && v.claude_deep && (() => {
         const deepChecks = effectiveClaudeDeepChecks(v);
         return (
-        <section className="result-card">
+        <section id="card-deep" className="result-card">
           <div className="rc-head">
             <h3>{tr("Claude 深度体检")}</h3>
             <span className="rc-score">
@@ -1225,7 +1313,7 @@ export default function ResultCards({
         );
       })()}
       {showDeepSeekOfficial && (
-        <section className="result-card">
+        <section id="card-deepseek_official" className="result-card">
           <div className="rc-head">
             <CardTitle
               title="DeepSeek 原厂鉴定"
@@ -1336,7 +1424,7 @@ export default function ResultCards({
         </section>
       )}
       {showKimiKVV && (
-        <section className="result-card">
+        <section id="card-kimi_kvv" className="result-card">
           <div className="rc-head">
             <CardTitle
               title="Kimi KVV 校验"
@@ -1464,7 +1552,7 @@ export default function ResultCards({
         </section>
       )}
       {showGPTOfficial && (
-        <section className="result-card">
+        <section id="card-gpt_official" className="result-card">
           <div className="rc-head">
             <CardTitle
               title="GPT 官方协议"
@@ -1483,12 +1571,18 @@ export default function ResultCards({
             (() => {
               const statusMeta =
                 gpo.status === "official"
-                  ? { label: "原厂官方 API", cls: "good" }
+                  ? { label: "OpenAI 官方通道", cls: "good" }
                   : gpo.status === "unofficial"
                     ? { label: "非官方渠道", cls: "bad" }
                     : gpo.status === "suspicious"
                       ? { label: "疑似非官方", cls: "warn" }
                       : { label: "证据不足", cls: "muted" };
+              const modeLabel =
+                gpo.channel_mode === "official_codex"
+                  ? tr("Codex OAuth / 官方网关")
+                  : gpo.channel_mode === "official_api"
+                    ? tr("OpenAI 1P 直连")
+                    : "";
               const summaryText = gpo.summary || gpo.reason || "";
               return (
                 <>
@@ -1503,11 +1597,18 @@ export default function ResultCards({
                       </>
                     )}
                   </div>
-                  {gpo.service_tier && (
+                  {(modeLabel || gpo.service_tier) && (
                     <div className="mini-stats">
-                      <span>
-                        {tr("服务档位")} <b>{gpo.service_tier}</b>
-                      </span>
+                      {modeLabel && (
+                        <span>
+                          {tr("通道模式")} <b>{modeLabel}</b>
+                        </span>
+                      )}
+                      {gpo.service_tier && (
+                        <span>
+                          {tr("服务档位")} <b>{gpo.service_tier}</b>
+                        </span>
+                      )}
                     </div>
                   )}
                   <div className="check-list">
@@ -1555,7 +1656,7 @@ export default function ResultCards({
         </section>
       )}
       {showTokenInflation && (
-        <section className="result-card inflation-card">
+        <section id="card-token_inflation" className="result-card inflation-card">
           <div className="rc-head">
             <CardTitle
               title="Token 膨胀检测"
@@ -1942,7 +2043,7 @@ export default function ResultCards({
       {showAbilityGroup && (
       <Group id="group-ability" title="能力表现">
       {showIQ && (
-      <section className={"result-card" + (v.conversation ? " conversation-wide" : "")}>
+      <section id="card-iq" className={"result-card" + (v.conversation ? " conversation-wide" : "")}>
         <div className="rc-head">
           <CardTitle title="推理表现" label="评分说明" text={trNote(q?.note, tr)} />
           <span className="rc-score">
@@ -2094,7 +2195,7 @@ export default function ResultCards({
         const isChannelMode = scored.total?.mode === "channel";
         const visionTags = (vision?.question?.tags ?? []).filter((tag) => !isInternalTag(tag));
         return (
-        <section className="result-card vision-card">
+        <section id="card-vision" className="result-card vision-card">
           <div className="rc-head">
             <CardTitle
               title="识图能力"
@@ -2175,13 +2276,21 @@ export default function ResultCards({
         </section>
         );
       })()}
+      {showPelican && (
+        <PelicanDeck
+          reportId={reportId}
+          model={model}
+          pelican={v.pelican}
+          loading={loading}
+        />
+      )}
       {(
         [
           ...(showTools ? [[tr("工具调用检测"), v.tools, "tools"] as const] : []),
           ...(showWeb ? [[tr("联网检测"), v.web, "web"] as const] : []),
         ]
       ).map(([title, result, partKey]) => (
-        <section className="result-card" key={partKey}>
+        <section id={`card-${partKey}`} className="result-card" key={partKey}>
           <div className="rc-head">
             <h3>{title}</h3>
             <span className="rc-score">
@@ -2218,7 +2327,7 @@ export default function ResultCards({
         </section>
       ))}
       {showKnowledge && (
-      <section className="result-card knowledge-card">
+      <section id="card-knowledge" className="result-card knowledge-card">
         <div className="rc-head">
           <h3>{tr("知识截止日期")}</h3>
         </div>
@@ -2229,13 +2338,14 @@ export default function ResultCards({
         ) : (
           <>
             <div className="metric-line">
-              <strong className={knowledge.correct ? "good" : "warn"}>
+              <strong className={knowledge.correct ? "good" : knowledge.status === "refused" ? "muted" : "warn"}>
                 {knowledgeLabel(knowledge, tr)}
               </strong>
               <span>{tr("客观事件")}</span>
             </div>
             <p className="muted">{trKnowledgeReason(knowledge.reason || "", tr)}</p>
             {knowledge.web_suspect && <p className="knowledge-note">{trKnowledgeSuspect(knowledge.web_suspect, tr)}</p>}
+            {knowledge.baseline_note && <p className="knowledge-note">{trKnowledgeBaseline(knowledge.baseline_note, tr)}</p>}
             {knowledge.gap_note && <p className="knowledge-note">{trKnowledgeGap(knowledge.gap_note, tr)}</p>}
             {!!knowledge.rows?.length && (
               <ul className="knowledge-ladder">
@@ -2243,7 +2353,7 @@ export default function ResultCards({
                   <li key={row.id}>
                     <b className={knowledgeMark(row, tr).cls}>{knowledgeMark(row, tr).text}</b>
                     <span>{row.happened_at || row.quarter}</span>
-                    <span>{row.event}</span>
+                    <span>{trKnowledgeEvent(row.event, tr)}</span>
                   </li>
                 ))}
               </ul>
@@ -2254,9 +2364,9 @@ export default function ResultCards({
       )}
       </Group>
       )}
-      {(showCache || cache || (claude && v.force_cache)) && (
+      {(showCacheCard || (claude && v.force_cache)) && (
         <Group id="group-cache" title="缓存">
-      {(showCache || cache) && <section className="result-card cache-card">
+      {showCacheCard && <section id="card-cache" className="result-card cache-card">
         <div className="rc-head">
           <h3>{tr("缓存读写验证")}</h3>
           <span className="rc-score">
@@ -2380,7 +2490,7 @@ export default function ResultCards({
         )}
       </section>}
       {claude && v.force_cache && (
-        <section className="result-card">
+        <section id="card-forcecache" className="result-card">
           <div className="rc-head">
             <h3>{tr("强制缓存检测")}</h3>
             <span className="rc-score">

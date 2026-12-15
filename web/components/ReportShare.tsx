@@ -1,7 +1,6 @@
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Icon from "@/components/Icon";
-import Link from "next/link";
 import { CertMeta, DetectVerdict, reportBadgeURL } from "@/lib/api";
 import {
   buildBattleReportMarkdown,
@@ -34,6 +33,11 @@ function currentDocumentTheme(): "light" | "dark" {
   return document.documentElement.dataset.mode === "dark" ? "dark" : "light";
 }
 
+function currentDocumentAccent(): string | undefined {
+  if (typeof document === "undefined") return undefined;
+  return document.documentElement.dataset.accent || undefined;
+}
+
 function fallbackVerifyUrl(id: string, cert?: CertMeta | null): string {
   if (cert?.verify_url) return cert.verify_url;
   const sig = cert?.sig ? `&verify=${encodeURIComponent(cert.sig)}` : "";
@@ -60,6 +64,7 @@ export default function ReportShare({
   const [copiedKey, setCopiedKey] = useState<"id" | "link" | "md" | "badge" | "img" | null>(null);
   const [internalModalOpen, setInternalModalOpen] = useState(false);
   const [certTheme, setCertTheme] = useState<"light" | "dark">("light");
+  const [certAccent, setCertAccent] = useState<string | undefined>(undefined);
   const [certBusy, setCertBusy] = useState(false);
   const [previewUrl, setPreviewUrl] = useState("");
   const [previewError, setPreviewError] = useState("");
@@ -95,7 +100,7 @@ export default function ReportShare({
   }, [cert?.cert_no, id]);
 
   const buildCertInput = useCallback(
-    (themeOverride?: "light" | "dark"): CertificateInput | null => {
+    (themeOverride?: "light" | "dark", accentOverride?: string): CertificateInput | null => {
       if (!verdict || !model) return null;
       const fp = resolveFingerprintState(model, verdict.fingerprint);
       const resolvedCert: CertMeta | undefined = cert
@@ -117,6 +122,7 @@ export default function ReportShare({
         cert: resolvedCert,
         siteAlias: siteAlias.trim() || undefined,
         theme: themeOverride ?? currentDocumentTheme(),
+        accent: accentOverride ?? currentDocumentAccent(),
         lang,
         tr,
       };
@@ -138,6 +144,16 @@ export default function ReportShare({
   useEffect(() => {
     if (!isModalOpen) return;
     setCertTheme(currentDocumentTheme());
+    setCertAccent(currentDocumentAccent());
+    if (typeof document === "undefined" || typeof MutationObserver === "undefined") return;
+    const observer = new MutationObserver(() => {
+      setCertAccent(currentDocumentAccent());
+    });
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-accent"],
+    });
+    return () => observer.disconnect();
   }, [isModalOpen]);
 
   useEffect(() => {
@@ -151,7 +167,7 @@ export default function ReportShare({
 
   useEffect(() => {
     if (!isModalOpen || !canExportCert) return;
-    const input = buildCertInput(certTheme);
+    const input = buildCertInput(certTheme, certAccent);
     if (!input) return;
     setPreviewError("");
     try {
@@ -161,7 +177,7 @@ export default function ReportShare({
       setPreviewUrl("");
       setPreviewError((err as Error)?.message || tr("证书渲染失败"));
     }
-  }, [isModalOpen, canExportCert, certTheme, buildCertInput, tr]);
+  }, [isModalOpen, canExportCert, certTheme, certAccent, buildCertInput, tr]);
 
   const qrSvg = useMemo(() => {
     if (!isModalOpen || !canExportCert) return "";
@@ -367,15 +383,30 @@ export default function ReportShare({
           <Icon name={copiedKey === "link" ? "check" : "link"} width="15" height="15" />
           <span>{tr("复制链接")}</span>
         </button>
-        <Link
-          className="btn-secondary"
-          aria-label={tr("打开独立报告")}
-          title={tr("打开独立报告")}
-          href={reportPath(id)}
-        >
-          <Icon name="arrow" width="15" height="15" />
-          <span>{tr("独立报告")}</span>
-        </Link>
+        {canExportCert && (
+          <button
+            type="button"
+            className="btn-secondary report-copy-md"
+            aria-label={tr("复制战报 MD")}
+            title={tr("复制战报 MD")}
+            onClick={handleCopyBattleMD}
+          >
+            <Icon name={copiedKey === "md" ? "check" : "copy"} width="15" height="15" />
+            <span>{copiedKey === "md" ? tr("已复制战报") : tr("复制战报 MD")}</span>
+          </button>
+        )}
+        {onExportJSON && (
+          <button
+            type="button"
+            className="btn-secondary report-export-json"
+            aria-label={tr("导出报告")}
+            title={tr("导出报告")}
+            onClick={onExportJSON}
+          >
+            <Icon name="fileText" width="15" height="15" />
+            <span>{tr("导出 JSON")}</span>
+          </button>
+        )}
       </div>
       <p
         className="report-share-status"

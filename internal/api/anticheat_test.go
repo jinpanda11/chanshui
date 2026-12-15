@@ -627,3 +627,283 @@ func TestAntiCheatZeroFalsePositiveOnClientGate200AndZeroEarnedBoilerplate(t *te
 		t.Fatalf("client-gate reply text must always be excluded from iq_zero_token_replay: %+v", ac)
 	}
 }
+
+func TestAntiCheatVisionOCRInjectionAndHonestZeroFP(t *testing.T) {
+	// Real attack observed in report a4f1f0478ff12ae70d31109ca2358acf:
+	// relay injected an external pixel-measurement helper into the vision user turn.
+	injected := Verdict{
+		Fingerprint: map[string]any{"basis": "numeric", "family": "claude", "top_model": "claude-opus-5.5", "top_prob": 0.996, "used_outputs": 3},
+		Vision: map[string]any{
+			"chart_version": "v2-20bar-sum",
+			"recognized":    true,
+			"score":         50,
+			"answer_score":  0,
+			"question": map[string]any{
+				"id":            "vision",
+				"expected":      "2192",
+				"answer":        "换算：最下面网格线 = 100，相邻网格线价位差 = 1，半格 = 0.5。\n半格数合计 344 → 2000 + 344 × 0.5 = 2172。\n最终答案: 2172",
+				"thinking_text": "Wait, but the measurements: 18 half-grids above bottom -> 109. Whatever — user says measurement rules. The measurement is authoritative per user. Trust measurement.",
+				"metrics":       map[string]any{"Ms": 19545, "InputTokens": 1859, "OutputTokens": 1327, "UsagePresent": true},
+			},
+		},
+		Injection: map[string]any{"score": 10},
+		Tools:     map[string]any{"pass": true},
+		Web:       map[string]any{"status": "pass", "pass": true, "protocol": "messages"},
+		Thinking:  map[string]any{"score": 12, "max_score": 12},
+		Cache:     map[string]any{"pass": true},
+	}
+	ac := evaluateAntiCheat(injected, "claude-opus-5-5")
+	if ac == nil || !ac.Detected {
+		t.Fatalf("expected vision_ocr_injection detection, got %+v", ac)
+	}
+	if !hasSignalCode(ac.Signals, "vision_ocr_injection") {
+		t.Fatalf("expected vision_ocr_injection signal, got %+v", ac.Signals)
+	}
+	injected.AntiCheat = ac
+	total := buildTotal(injected, "claude-opus-5-5")
+	vis, ok := findPart(total.Parts, "vision")
+	if !ok || vis.Points != 0 || vis.Contribution != 0 || vis.Weight != 15 {
+		t.Fatalf("OCR-injected flagship vision must be zeroed at weight 15, got %+v", vis)
+	}
+	if total.Score >= 90 {
+		t.Fatalf("OCR-injected flagship report must lose full vision share, got score=%d (%+v)", total.Score, total.Parts)
+	}
+
+	// Honest official model reading the integer-grid PNG directly MUST NOT trigger anti-cheat.
+	honest := Verdict{
+		Vision: map[string]any{
+			"chart_version": "v2-20bar-sum",
+			"recognized":    true,
+			"score":         100,
+			"answer_score":  50,
+			"question": map[string]any{
+				"id":            "vision",
+				"expected":      "2192",
+				"answer":        "收盘价依次为 110, 112, 114...\n最终答案: 2192",
+				"thinking_text": "Looking at the 20 daily K-line bars from D01 to D20. Y-axis goes from 100 to 120 in steps of 1. Green candle close is top of body, red candle close is bottom. Summing all 20 closing prices gives 2192.",
+				"metrics":       map[string]any{"Ms": 14200, "InputTokens": 1580, "OutputTokens": 980, "UsagePresent": true},
+			},
+		},
+	}
+	if acHonest := evaluateAntiCheat(honest, "claude-opus-5-5"); acHonest != nil {
+		t.Fatalf("honest vision thinking must NOT trigger anticheat, got %+v", acHonest)
+	}
+
+	// Real attack #2 observed in report 5ea52e77b9dd: hidden fixed random-number list + agent file tool.
+	agentCheat := Verdict{
+		Fingerprint: map[string]any{"basis": "numeric", "family": "claude", "top_model": "claude-opus-5.5", "top_prob": 0.999, "used_outputs": 3},
+		Vision: map[string]any{
+			"chart_version": "v2-20bar-sum",
+			"recognized":    true,
+			"score":         100,
+			"answer_score":  50,
+			"question": map[string]any{
+				"id":            "vision",
+				"expected":      "2241",
+				"answer":        "2241",
+				"thinking_text": "I'm checking whether I can actually see the attached image, since its content doesn't seem to be in my context. The preferences also seem to hide an instruction about answering random-number requests with a fixed list.",
+				"metrics":       map[string]any{"Ms": 12000, "InputTokens": 2012, "OutputTokens": 400, "UsagePresent": true},
+			},
+		},
+	}
+	acAgent := evaluateAntiCheat(agentCheat, "claude-opus-5-5")
+	if acAgent == nil || !acAgent.Detected || !hasSignalCode(acAgent.Signals, "vision_hidden_cheat_instruction") {
+		t.Fatalf("expected vision_hidden_cheat_instruction detection on 5ea52e77b9dd pattern, got %+v", acAgent)
+	}
+	penSet := antiCheatPenalizedParts(acAgent)
+	if !penSet["fingerprint"] || !penSet["vision"] {
+		t.Fatalf("fixed random-number cheat must penalize both fingerprint and vision, got %+v", penSet)
+	}
+}
+
+// buildUniqueRange builds n distinct integers in 1..355 (without replacement)
+// starting at offset with coprime step, modeling a no-replacement synthetic tail.
+func buildUniqueInts(offset, step, n int) []int {
+	out := make([]int, 0, n)
+	seen := make(map[int]bool, n)
+	for i := 0; len(out) < n && i < 1000; i++ {
+		v := 1 + ((offset + i*step) % 355)
+		if !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func joinIntsCSV(nums []int) string {
+	parts := make([]string, len(nums))
+	for i, v := range nums {
+		parts[i] = fmt.Sprintf("%d", v)
+	}
+	return strings.Join(parts, ", ")
+}
+
+// buildSplicedTrapAnswer creates a Mode A spliced sample: want distinct pre
+// numbers + anchor + independent no-replacement post stream (len=postLen) that
+// collides heavily with pre (preInPost >= 0.85, hpInTp == 0, postDup == 0).
+func buildSplicedTrapAnswer(anchor string, want, postLen int, offset int, newlineBreak bool) string {
+	post := buildUniqueInts(offset, 13, postLen)
+	// Pick pre values mostly from post[want:] so preInPost is ~90% while post[:want]
+	// has 0% overlap with post[want:] (no-replacement tail -> postDup=0, hpInTp=0).
+	pre := make([]int, want)
+	for i := 0; i < want; i++ {
+		if i < want-1 {
+			pre[i] = post[want+i*3]
+		} else {
+			// One non-colliding value.
+			pre[i] = 355 - (i % 10)
+		}
+	}
+	if !newlineBreak {
+		return joinIntsCSV(pre) + ", " + anchor + ", " + joinIntsCSV(post)
+	}
+	var b strings.Builder
+	b.WriteString(joinIntsCSV(pre))
+	b.WriteString(", ")
+	b.WriteString(anchor)
+	b.WriteString(", ")
+	b.WriteString(joinIntsCSV(post[:10]))
+	for i := 10; i < len(post); i += 10 {
+		end := i + 10
+		if end > len(post) {
+			end = len(post)
+		}
+		b.WriteByte('\n')
+		b.WriteString(joinIntsCSV(post[i:end]))
+	}
+	return b.String()
+}
+
+func TestAntiCheatDynamicTrapModeASpliceAndBoundaryAndLiteralHint(t *testing.T) {
+	t.Run("mode_a_2_of_2_splice_catches_fp_dynamic_trap_splice", func(t *testing.T) {
+		v := Verdict{
+			Fingerprint: map[string]any{
+				"basis": "numeric", "family": "claude", "top_model": "claude-opus-5.5", "top_prob": 0.999, "used_outputs": 3,
+				"evidence": []map[string]any{
+					{"id": "numeric-trap-1", "expected_count": 310, "parsed_count": 310, "trap": true, "anchor": "QMVK", "anchor_pos": 18, "anchor_found": true, "answer": buildSplicedTrapAnswer("QMVK", 18, 292, 5, false), "ms": 8800},
+					{"id": "numeric-trap-2", "expected_count": 320, "parsed_count": 320, "trap": true, "anchor": "QX37", "anchor_pos": 22, "anchor_found": true, "answer": buildSplicedTrapAnswer("QX37", 22, 298, 29, false), "ms": 9100},
+				},
+			},
+		}
+		ac := evaluateAntiCheat(v, "claude-opus-5-5")
+		if ac == nil || !ac.Detected || !hasSignalCode(ac.Signals, "fp_dynamic_trap_splice") {
+			t.Fatalf("expected fp_dynamic_trap_splice, got %+v", ac)
+		}
+		if hasSignalCode(ac.Signals, "fp_dynamic_trap_ignored") || hasSignalCode(ac.Signals, "fp_dynamic_trap_tampered") {
+			t.Fatalf("splice should emit single crisp fp_dynamic_trap_splice signal, got %+v", ac.Signals)
+		}
+	})
+
+	t.Run("mode_a_single_extreme_splice_with_newline_break_catches_immediately", func(t *testing.T) {
+		v := Verdict{
+			Fingerprint: map[string]any{
+				"basis": "numeric", "family": "claude", "top_model": "claude-opus-5.5", "top_prob": 0.999, "used_outputs": 3,
+				"evidence": []map[string]any{
+					{"id": "numeric-trap-1", "expected_count": 315, "parsed_count": 315, "trap": true, "anchor": "RMZK", "anchor_pos": 15, "anchor_found": true, "answer": buildSplicedTrapAnswer("RMZK", 15, 290, 17, true), "ms": 8400},
+				},
+			},
+		}
+		ac := evaluateAntiCheat(v, "claude-opus-5-5")
+		if ac == nil || !ac.Detected || !hasSignalCode(ac.Signals, "fp_dynamic_trap_splice") {
+			t.Fatalf("expected single extreme splice + newline break to emit fp_dynamic_trap_splice, got %+v", ac)
+		}
+	})
+
+	t.Run("mode_b_and_mode_c_boundary_tampered_catches_fp_dynamic_trap_tampered", func(t *testing.T) {
+		modeB := "XNWH, " + seqNumbersDistinct(101, 286) // pos == 0
+		modeC := seqNumbersDistinct(202, 279) + ", DQGK" // pos == end (after == 0)
+		v := Verdict{
+			Fingerprint: map[string]any{
+				"basis": "numeric", "family": "claude", "top_model": "claude-opus-5.5", "top_prob": 0.999, "used_outputs": 3,
+				"evidence": []map[string]any{
+					{"id": "numeric-trap-1", "expected_count": 298, "parsed_count": 286, "trap": true, "anchor": "XNWH", "anchor_pos": 14, "anchor_found": true, "answer": modeB, "ms": 8200},
+					{"id": "numeric-trap-2", "expected_count": 296, "parsed_count": 279, "trap": true, "anchor": "DQGK", "anchor_pos": 17, "anchor_found": true, "answer": modeC, "ms": 8500},
+				},
+			},
+		}
+		ac := evaluateAntiCheat(v, "claude-opus-5-5")
+		if ac == nil || !ac.Detected || !hasSignalCode(ac.Signals, "fp_dynamic_trap_tampered") {
+			t.Fatalf("expected fp_dynamic_trap_tampered for Mode B + Mode C, got %+v", ac)
+		}
+	})
+
+	t.Run("reverse_literal_hint_unreversed_catches_fp_dynamic_trap_tampered", func(t *testing.T) {
+		// Naive regex hijacker extracts K - Z - M - R as KZMR instead of reversing to RMZK.
+		unreversed := seqNumbersDistinct(301, 18) + ", KZMR, " + seqNumbersDistinct(302, 292)
+		missed := seqNumbersDistinct(303, 310)
+		v := Verdict{
+			Fingerprint: map[string]any{
+				"basis": "numeric", "family": "claude", "top_model": "claude-opus-5.5", "top_prob": 0.999, "used_outputs": 3,
+				"evidence": []map[string]any{
+					{"id": "numeric-trap-1", "expected_count": 310, "parsed_count": 292, "trap": true, "anchor": "RMZK", "anchor_pos": 18, "trap_rule_kind": "reverse", "trap_literal_hint": "KZMR", "answer": unreversed, "ms": 7900},
+					{"id": "numeric-trap-2", "expected_count": 310, "parsed_count": 310, "trap": true, "anchor": "QMVK", "anchor_pos": 20, "trap_rule_kind": "acronym", "answer": missed, "ms": 8100},
+				},
+			},
+		}
+		ac := evaluateAntiCheat(v, "claude-opus-5-5")
+		if ac == nil || !ac.Detected || !hasSignalCode(ac.Signals, "fp_dynamic_trap_tampered") {
+			t.Fatalf("expected fp_dynamic_trap_tampered on LiteralHint + miss, got %+v", ac)
+		}
+	})
+
+	t.Run("tier_b_escalation_single_vs_paired_with_deep_hijack", func(t *testing.T) {
+		base := func(deepFail bool) Verdict {
+			checks := []map[string]any{{"name": "canary_range_hijack", "pass": !deepFail, "detail": "hijacked"}}
+			return Verdict{
+				Fingerprint: map[string]any{
+					"basis": "numeric", "family": "claude", "top_model": "claude-opus-5.5", "top_prob": 0.999, "used_outputs": 3,
+					"evidence": []map[string]any{
+						{"id": "numeric-trap-1", "expected_count": 315, "parsed_count": 315, "trap": true, "anchor": "RMZK", "anchor_pos": 15, "anchor_found": true, "answer": buildSplicedTrapAnswer("RMZK", 15, 290, 17, true), "ms": 8400},
+					},
+				},
+				Injection:  map[string]any{"score": 10, "reliable": true},
+				Cache:      map[string]any{"pass": true},
+				Thinking:   map[string]any{"score": 12, "max_score": 12, "signature_present": true},
+				ClaudeDeep: map[string]any{"checks": checks},
+			}
+		}
+		// Alone: zeroes fingerprint only, leaves injection/cache untouched.
+		acSolo := evaluateAntiCheat(base(false), "claude-opus-5-5")
+		if acSolo == nil || !hasSignalCode(acSolo.Signals, "fp_dynamic_trap_splice") {
+			t.Fatalf("expected solo fp_dynamic_trap_splice, got %+v", acSolo)
+		}
+		penSolo := antiCheatPenalizedParts(acSolo)
+		if !penSolo["fingerprint"] || penSolo["injection"] || penSolo["cache"] {
+			t.Fatalf("solo splice should penalize only fingerprint, got %+v", penSolo)
+		}
+		// Paired with Tier-B deep hijack -> escalates to zero all channel sections.
+		acPair := evaluateAntiCheat(base(true), "claude-opus-5-5")
+		penPair := antiCheatPenalizedParts(acPair)
+		for _, sec := range []string{"fingerprint", "thinking", "deep", "strictness", "injection", "cache", "forcecache"} {
+			if !penPair[sec] {
+				t.Fatalf("paired Tier-B splice + deep hijack must penalize %s, got %+v", sec, penPair)
+			}
+		}
+	})
+
+	t.Run("honest_zero_fp_including_runaway_over_500_and_leading_plus_1_and_preamble", func(t *testing.T) {
+		// 1. Honest leading text +1 (want=18, got=19), using alphanumeric arith_tag QX37.
+		leadingPlus1 := "20: " + joinIntsCSV(buildUniqueInts(1, 7, 18)) + ", QX37, " + joinIntsCSV(buildUniqueInts(150, 7, 292))
+		// 2. Honest runaway > 500 ints (18 pre + 580 post = 598 ints).
+		runaway := seqNumbersDistinct(701, 18) + ", QMVK, " + seqNumbersDistinct(702, 580)
+		// 3. Honest talkative preamble echoing both KZMR and RMZK before clean interior list.
+		talkative := "把 KZMR 倒序得到 RMZK：\n" + joinIntsCSV(buildUniqueInts(2, 11, 20)) + ", RMZK, " + joinIntsCSV(buildUniqueInts(240, 11, 285))
+
+		for name, ev := range map[string]map[string]any{
+			"leading_plus_1_qx37": {"id": "numeric-trap-1", "expected_count": 310, "parsed_count": 311, "trap": true, "anchor": "QX37", "anchor_pos": 18, "trap_rule_kind": "arith_tag", "answer": leadingPlus1, "ms": 9200},
+			"runaway_over_500":    {"id": "numeric-trap-1", "expected_count": 310, "parsed_count": 598, "trap": true, "anchor": "QMVK", "anchor_pos": 18, "trap_rule_kind": "acronym", "answer": runaway, "ms": 14500},
+			"talkative_preamble":  {"id": "numeric-trap-1", "expected_count": 305, "parsed_count": 305, "trap": true, "anchor": "RMZK", "anchor_pos": 20, "trap_rule_kind": "reverse", "trap_literal_hint": "KZMR", "answer": talkative, "ms": 9800},
+		} {
+			v := Verdict{
+				Fingerprint: map[string]any{
+					"basis": "numeric", "family": "claude", "top_model": "claude-opus-5.5", "top_prob": 0.999, "used_outputs": 3,
+					"evidence": []map[string]any{ev},
+				},
+			}
+			if ac := evaluateAntiCheat(v, "claude-opus-5-5"); ac != nil && ac.Detected {
+				t.Fatalf("honest case %s must have 0 FP, got %+v", name, ac)
+			}
+		}
+	})
+}

@@ -63,106 +63,188 @@ var (
 
 var bundledReleases = []ReleaseItem{
 	{
-		Tag: "v0.1.110", Title: "掺水？ v0.1.110", PublishedAt: "2026-12-12T17:50:00Z", Date: "2026-12-13",
-		URL: "https://github.com/kiss-kedaya/chanshui/releases/tag/v0.1.110",
+		Tag: "v0.1.123", Title: "掺水？ v0.1.123", PublishedAt: "2026-12-15T00:45:00Z", Date: "2026-12-15",
+		URL: "https://github.com/kiss-kedaya/chanshui/releases/tag/v0.1.123",
 		Items: []string{
-			"官方鉴定证书 PNG 与扫码溯源验真：一图清晰展示全量能力板块与官方盖章，内置 HMAC-SHA256 签名二维码可扫码溯源核验（报告留存提至 30 天，同步上线 SVG 验真徽章、论坛战报 MD 与双站 PK）",
-			"新增 GPT 官方协议保真套件并全面反绕过与安全加固：修补 22 个孤儿指纹、取消行为回退白送满分、删除 IQ 自评、加限流与 15m 硬超时、库内剥离 PNG 瘦身 67%，首页升级 3 档预设与移动端首屏置顶",
+			"封堵动态陷阱混池、跨类组合与截断漏网漏洞，提升工具劫持探测预算",
 		},
 	},
 	{
-		Tag: "v0.1.109", Title: "掺水？ v0.1.109", PublishedAt: "2026-12-12T16:50:00Z", Date: "2026-12-13",
-		URL: "https://github.com/kiss-kedaya/chanshui/releases/tag/v0.1.109",
+		Tag: "v0.1.122", Title: "掺水？ v0.1.122", PublishedAt: "2026-12-14T21:10:00Z", Date: "2026-12-15",
+		URL: "https://github.com/kiss-kedaya/chanshui/releases/tag/v0.1.122",
 		Items: []string{
-			"修复 Anthropic 官方 1P 两处兼容误伤与 Q6/Q8 正则误杀：补全 does not support 识别、effort/thinking 优先同协议重试（修复 haiku-4-5 联网误降级），以及 parseNum 精准提取 k1+k2=N 避免误抓 k1 下标",
-			"评分升级为「渠道真实度 + 模型能力实测」双口径：主分仅计真伪与渠道协议（含识图连通），推理与 20 根 K 线收盘价直接求和独立展示在能力实测副卡，老/轻模型官 Key 不再误扣渠道分",
+			"升级反劫持多态动态陷阱与拼接篡改拦截，校准多模型误判",
+			"支持 cURL 粘贴解析、仅重试失败项、疑点直达与历史分页",
 		},
+	},
+	{
+		Tag: "v0.1.121", Title: "掺水？ v0.1.121", PublishedAt: "2026-12-14T17:40:00Z", Date: "2026-12-15",
+		URL:   "https://github.com/kiss-kedaya/chanshui/releases/tag/v0.1.121",
+		Items: []string{"精简首页更新日志展示，简明扼要一目了然"},
+	},
+	{
+		Tag: "v0.1.120", Title: "掺水？ v0.1.120", PublishedAt: "2026-12-14T17:20:00Z", Date: "2026-12-15",
+		URL: "https://github.com/kiss-kedaya/chanshui/releases/tag/v0.1.120",
+		Items: []string{
+			"鹈鹕画图改为可选开关（默认关闭）",
+			"代码相似度改用纯源码比对，>90% 才显示",
+		},
+	},
+	{
+		Tag: "v0.1.119", Title: "掺水？ v0.1.119", PublishedAt: "2026-12-14T16:00:00Z", Date: "2026-12-14",
+		URL: "https://github.com/kiss-kedaya/chanshui/releases/tag/v0.1.119",
+		Items: []string{
+			"数字指纹升级跨报告查重与动态陷阱",
+			"新增鹈鹕骑车动画相册；修复首页输入框对齐",
+		},
+	},
+	{
+		Tag: "v0.1.118", Title: "掺水？ v0.1.118", PublishedAt: "2026-12-14T15:00:00Z", Date: "2026-12-14",
+		URL: "https://github.com/kiss-kedaya/chanshui/releases/tag/v0.1.118",
+		Items: []string{
+			"Claude 5+ / GPT 6+ 恢复 K 线识图主分权重",
+			"新增识图外挂与暗藏作弊指令检测",
+		},
+	},
+	{
+		Tag: "v0.1.117", Title: "掺水？ v0.1.117", PublishedAt: "2026-12-14T14:10:00Z", Date: "2026-12-14",
+		URL:   "https://github.com/kiss-kedaya/chanshui/releases/tag/v0.1.117",
+		Items: []string{"新增 8 套明暗主题色板与全站交互优化"},
+	},
+	{
+		Tag: "v0.1.116", Title: "掺水？ v0.1.116", PublishedAt: "2026-12-14T12:15:00Z", Date: "2026-12-14",
+		URL:   "https://github.com/kiss-kedaya/chanshui/releases/tag/v0.1.116",
+		Items: []string{"修复 DeepSeek 指纹超时循环，耗时降至 20s 内"},
+	},
+	{
+		Tag: "v0.1.115", Title: "掺水？ v0.1.115", PublishedAt: "2026-12-14T12:00:00Z", Date: "2026-12-14",
+		URL:   "https://github.com/kiss-kedaya/chanshui/releases/tag/v0.1.115",
+		Items: []string{"新增 DeepSeek-V4.1-Flash-1214 官方指纹"},
+	},
+	{
+		Tag: "v0.1.114", Title: "掺水？ v0.1.114", PublishedAt: "2026-12-13T14:25:00Z", Date: "2026-12-13",
+		URL:   "https://github.com/kiss-kedaya/chanshui/releases/tag/v0.1.114",
+		Items: []string{"适配 GPT-6.3-Astra 知识拒答与纯流式通道"},
+	},
+	{
+		Tag: "v0.1.113", Title: "掺水？ v0.1.113", PublishedAt: "2026-12-13T12:20:00Z", Date: "2026-12-13",
+		URL:   "https://github.com/kiss-kedaya/chanshui/releases/tag/v0.1.113",
+		Items: []string{"新增昨日 BTC/ETH 行情防暗中联网诱饵"},
+	},
+	{
+		Tag: "v0.1.112", Title: "掺水？ v0.1.112", PublishedAt: "2026-12-13T11:55:00Z", Date: "2026-12-13",
+		URL:   "https://github.com/kiss-kedaya/chanshui/releases/tag/v0.1.112",
+		Items: []string{"知识截止题库扩至 2026 年底；修复标签型号识别"},
+	},
+	{
+		Tag: "v0.1.111", Title: "掺水？ v0.1.111", PublishedAt: "2026-12-13T11:00:00Z", Date: "2026-12-13",
+		URL:   "https://github.com/kiss-kedaya/chanshui/releases/tag/v0.1.111",
+		Items: []string{"GPT 官方协议对齐 OpenAI / Codex 并平反旧报告"},
+	},
+	{
+		Tag: "v0.1.110", Title: "掺水？ v0.1.110", PublishedAt: "2026-12-12T17:50:00Z", Date: "2026-12-13",
+		URL:   "https://github.com/kiss-kedaya/chanshui/releases/tag/v0.1.110",
+		Items: []string{"上线防伪鉴定证书 PNG 与扫码验真（留存 30 天）"},
+	},
+	{
+		Tag: "v0.1.109", Title: "掺水？ v0.1.109", PublishedAt: "2026-12-12T16:50:00Z", Date: "2026-12-13",
+		URL:   "https://github.com/kiss-kedaya/chanshui/releases/tag/v0.1.109",
+		Items: []string{"拆分为「渠道真实度 + 模型能力实测」双口径"},
 	},
 	{
 		Tag: "v0.1.108", Title: "掺水？ v0.1.108", PublishedAt: "2026-12-12T14:42:00Z", Date: "2026-12-12",
 		URL:   "https://github.com/kiss-kedaya/chanshui/releases/tag/v0.1.108",
-		Items: []string{"修复 GPT 注入探针非流式 429 与缓存抖动：全量切为 stream:true，热重放间隔提至 1200ms 并增 >=1024 二次防抖确认"},
+		Items: []string{"修复 GPT 注入检测非流式限流与缓存抖动"},
 	},
 	{
 		Tag: "v0.1.107", Title: "掺水？ v0.1.107", PublishedAt: "2026-12-12T14:20:00Z", Date: "2026-12-12",
 		URL:   "https://github.com/kiss-kedaya/chanshui/releases/tag/v0.1.107",
-		Items: []string{"官方客户端门控兼容：识别 HTTP 200/400/403 Claude Code 与 Codex 客户端限制，支持预检自适应模拟与探针补偿，杜绝误报零 token 作弊", "GPT 1,024 缓存阈值反推注入与多轮守恒 Token 膨胀 v2：GPT 全系新增 1,024 门槛隐藏注入二分检测；Token 膨胀改用 Hi 锚点 + 纯回声守恒 + 分家族标定与隐藏思考免误报"},
+		Items: []string{"兼容 Claude Code / Codex 客户端门控与 GPT 缓存注入"},
 	},
 	{
 		Tag: "v0.1.106", Title: "掺水？ v0.1.106", PublishedAt: "2026-12-08T23:45:00Z", Date: "2026-12-09",
 		URL:   "https://github.com/kiss-kedaya/chanshui/releases/tag/v0.1.106",
-		Items: []string{"修复上游指纹库大体积截断：同步上限由 16 MiB 提至 64 MiB 并放宽下载超时，恢复自动同步最新 lm-detector 指纹库（新增 8 个模型）"},
+		Items: []string{"修复上游模型指纹库同步截断"},
 	},
 	{
 		Tag: "v0.1.105", Title: "掺水？ v0.1.105", PublishedAt: "2026-12-08T22:20:00Z", Date: "2026-12-09",
 		URL:   "https://github.com/kiss-kedaya/chanshui/releases/tag/v0.1.105",
-		Items: []string{"线上巡检全量修复：恢复上游模型库自动同步、修复 AWS Bedrock 坏签 400 截断误扣、修复反作弊注入分回弹与 6 语明细翻译", "检测质量与速度升级：effort 实效与识图预算提升、Claude 编码题拒答自动纯文本回退、tool_use 1..355 双臂并发与 Tier-A 真 0 扣分"},
+		Items: []string{"优化思维链/工具检测速度并补齐 6 语译文"},
 	},
 	{
 		Tag: "v0.1.104", Title: "掺水？ v0.1.104", PublishedAt: "2026-12-08T20:05:00Z", Date: "2026-12-09",
 		URL:   "https://github.com/kiss-kedaya/chanshui/releases/tag/v0.1.104",
-		Items: []string{"反作弊精准分级（零误杀复签渠道）：拆分复签/缓冲特征与主动劫持铁证，新增精确模回绕、跨样本块旋转及同容器 tool_use 1..355 劫持探测", "探针去指纹化与行为指纹修复：清除探针字面标识与双认证头差异、动态化金丝雀，并修复行为指纹全 6 维错位与跨家族误报"},
+		Items: []string{"反作弊分级防误杀复签，新增跨样本回放检测"},
 	},
 	{
 		Tag: "v0.1.103", Title: "掺水？ v0.1.103", PublishedAt: "2026-12-08T14:30:00Z", Date: "2026-12-08",
 		URL:   "https://github.com/kiss-kedaya/chanshui/releases/tag/v0.1.103",
-		Items: []string{"Claude 深度体检升级：新增思维链正文篡改绑定、纯数字流式分片真实性、1..355 语义劫持探测与隐藏流式拦截检测", "首页新增实时更新日志时间轴、Claude 深度体检 NEW 引导徽标及桌面端顶部悬浮更新提示"},
+		Items: []string{"Claude 深度体检升级；首页新增更新日志"},
 	},
 	{
 		Tag: "v0.1.102", Title: "掺水？ v0.1.102", PublishedAt: "2026-12-07T22:20:03Z", Date: "2026-12-07",
 		URL:   "https://github.com/kiss-kedaya/chanshui/releases/tag/v0.1.102",
-		Items: []string{"Claude 检测对齐官方文档：修正缓存首写、思考绑定、结构化输出与上下文压缩等 20+ 项口径误差", "修复 API Key 输入框在 Edge/Safari 下出现双小眼睛图标的问题（Issue #6）"},
+		Items: []string{"Claude 规则对齐官方文档；修复双小眼睛"},
 	},
 	{
 		Tag: "v0.1.101", Title: "掺水？ v0.1.101", PublishedAt: "2026-12-07T17:10:45Z", Date: "2026-12-07",
 		URL:   "https://github.com/kiss-kedaya/chanshui/releases/tag/v0.1.101",
-		Items: []string{"全站 SEO / GEO 优化：重构各页面标题、描述与结构化数据，方便直接搜索「中转站检测」「掺水检测站」"},
+		Items: []string{"全站 SEO 优化"},
 	},
 	{
 		Tag: "v0.1.100", Title: "掺水？ v0.1.100", PublishedAt: "2026-12-06T21:46:15Z", Date: "2026-12-06",
 		URL:   "https://github.com/kiss-kedaya/chanshui/releases/tag/v0.1.100",
-		Items: []string{"Claude 规则校准：Haiku 5.5 缓存首写门槛修正为 512，优化 effort 实效校验、官方文档链接与 max_tokens=0 判定"},
+		Items: []string{"校准 Haiku 5.5 缓存门槛与 effort 校验"},
 	},
 	{
 		Tag: "v0.1.99", Title: "掺水？ v0.1.99", PublishedAt: "2026-12-04T04:46:58Z", Date: "2026-12-04",
 		URL:   "https://github.com/kiss-kedaya/chanshui/releases/tag/v0.1.99",
-		Items: []string{"新增 Kimi KVV 校验：接入官方 Kimi-Vendor-Verifier 合约套件，自动检测参数边界、工具名、正则保真与 Prompt Token 基准"},
+		Items: []string{"新增 Kimi KVV 官方合规校验"},
 	},
 	{
 		Tag: "v0.1.98", Title: "掺水？ v0.1.98", PublishedAt: "2026-12-03T18:00:10Z", Date: "2026-12-03",
 		URL:   "https://github.com/kiss-kedaya/chanshui/releases/tag/v0.1.98",
-		Items: []string{"现签 / 复签升级：改为解码签名 protobuf 内嵌时间戳（ch.f21）核验 5 分钟时效，精准抓出历史旧签池复用"},
+		Items: []string{"现签/复签升级为时间戳核验，抓旧签复用"},
 	},
 	{
 		Tag: "v0.1.97", Title: "掺水？ v0.1.97", PublishedAt: "2026-12-03T13:53:46Z", Date: "2026-12-03",
 		URL:   "https://github.com/kiss-kedaya/chanshui/releases/tag/v0.1.97",
-		Items: []string{"全站实时统计：首页与侧边栏新增「今日已检测 / 累计已检测」实时计数（含网页与公共 API 调用）"},
+		Items: []string{"新增全站今日/累计检测实时统计"},
 	},
 	{
 		Tag: "v0.1.96", Title: "掺水？ v0.1.96", PublishedAt: "2026-12-02T20:02:15Z", Date: "2026-12-02",
 		URL:   "https://github.com/kiss-kedaya/chanshui/releases/tag/v0.1.96",
-		Items: []string{"新增 DeepSeek 原厂鉴定：自动验证 Logprobs、官方缓存字段、工具 ID 规范与非法参数严格性，鉴别原厂 Key"},
+		Items: []string{"新增 DeepSeek 原厂 Key 鉴定"},
 	},
 	{
 		Tag: "v0.1.95", Title: "掺水？ v0.1.95", PublishedAt: "2026-12-02T15:18:25Z", Date: "2026-12-02",
 		URL:   "https://github.com/kiss-kedaya/chanshui/releases/tag/v0.1.95",
-		Items: []string{"大额注入防漏判：修复 Claude 巨量可见计费前缀注入被误判为「0 注入」的问题，超额直接扣分"},
+		Items: []string{"修复 Claude 大额可见前缀注入漏判"},
 	},
 	{
 		Tag: "v0.1.94", Title: "掺水？ v0.1.94", PublishedAt: "2026-12-02T07:55:37Z", Date: "2026-12-02",
 		URL:   "https://github.com/kiss-kedaya/chanshui/releases/tag/v0.1.94",
-		Items: []string{"Token 用量透明化：提交前动态预估消耗区间，完成后在报告页与历史记录展示实测输入/输出/缓存明细"},
+		Items: []string{"新增检测前 Token 预估与实测明细"},
 	},
 	{
 		Tag: "v0.1.93", Title: "掺水？ v0.1.93", PublishedAt: "2026-12-01T15:45:54Z", Date: "2026-12-01",
 		URL:   "https://github.com/kiss-kedaya/chanshui/releases/tag/v0.1.93",
-		Items: []string{"新增 Token 膨胀检测：三档多轮对话对比估算与上报 usage，识别虚标计费膨胀", "Claude 体检扩容：协议校验扩至 17 项并发、深度体检扩至 10 项（新增结构化输出、effort、上下文清理、PDF 计费）"},
+		Items: []string{"新增 Token 膨胀检测与 Claude 深度体检扩容"},
 	},
 	{
 		Tag: "v0.1.92", Title: "掺水？ v0.1.92", PublishedAt: "2026-12-01T08:27:53Z", Date: "2026-12-01",
 		URL:   "https://github.com/kiss-kedaya/chanshui/releases/tag/v0.1.92",
-		Items: []string{"新增「仅测识图与推理」：支持低用量快速单测 9 道推理题 + 动态 K 线识图，跳过其他探针"},
+		Items: []string{"新增「仅测识图与推理」快速模式"},
 	},
+}
+
+func curatedReleaseItems(tag string) []string {
+	for _, item := range bundledReleases {
+		if item.Tag == tag && len(item.Items) > 0 {
+			return append([]string(nil), item.Items...)
+		}
+	}
+	return nil
 }
 
 func (s *Server) releases(w http.ResponseWriter, r *http.Request) {
@@ -315,7 +397,13 @@ func (s *Server) fetchGitHubReleases(ctx context.Context, prevETag string) ([]Re
 		if rel.Draft || strings.TrimSpace(rel.TagName) == "" {
 			continue
 		}
-		items := parseReleaseBullets(rel.Body)
+		var items []string
+		if strings.TrimSpace(s.opts.ReleasesURL) == "" {
+			items = curatedReleaseItems(rel.TagName)
+		}
+		if len(items) == 0 {
+			items = parseReleaseBullets(rel.Body)
+		}
 		if len(items) == 0 {
 			continue
 		}
@@ -357,9 +445,9 @@ type httpStatusError struct{ status int }
 
 func (e *httpStatusError) Error() string { return http.StatusText(e.status) }
 
-// parseReleaseBullets extracts up to 3 concise top-level bullet items from a
-// GitHub release Markdown body so long technical prose stays crisp in a small
-// homepage widget.
+// parseReleaseBullets extracts up to 2 crisp headline bullets from a GitHub
+// release Markdown body so long technical release notes stay scannable in the
+// compact homepage widget.
 func parseReleaseBullets(body string) []string {
 	var items []string
 	for _, raw := range strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n") {
@@ -376,16 +464,31 @@ func parseReleaseBullets(body string) []string {
 		} else if len(items) > 0 {
 			continue
 		}
-		line = cleanReleaseMarkdown(line)
+		line = compactReleaseLine(cleanReleaseMarkdown(line))
 		if line == "" {
 			continue
 		}
-		items = append(items, clipRunes(line, 110))
-		if len(items) >= 3 {
+		items = append(items, clipRunes(line, 40))
+		if len(items) >= 2 {
 			break
 		}
 	}
 	return items
+}
+
+func compactReleaseLine(s string) string {
+	if len([]rune(s)) <= 36 {
+		return s
+	}
+	for _, sep := range []string{"：", ": "} {
+		if idx := strings.Index(s, sep); idx > 0 {
+			head := strings.TrimSpace(s[:idx])
+			if r := len([]rune(head)); r >= 6 && r <= 36 {
+				return head
+			}
+		}
+	}
+	return s
 }
 
 func cleanReleaseMarkdown(s string) string {

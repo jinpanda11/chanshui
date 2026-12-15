@@ -1,4 +1,5 @@
 "use client";
+import Icon from "@/components/Icon";
 import { KeyboardEvent as ReactKeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
 import { formatLocaleNumber, useI18n } from "@/lib/i18n";
 
@@ -46,7 +47,8 @@ const SECTION_META: Record<string, { badge: "scored" | "ability" | "unscored" | 
   kimi_kvv: { badge: "kimi", desc: "依据 Moonshot 官方 KVV 套件，核验参数边界、128 字符工具名、Schema 正则防截断、异常工具拒收、严格 json_schema、流式 Prompt Token 基准与 K3 特性" },
   gpt_official: { badge: "gpt", desc: "核验 OpenAI /v1/responses 原生流式事件、非法参数边界防 200 软着陆、推理参数校验、service_tier 回显与加密推理块" },
   iq: { badge: "ability", desc: "9 道随机编码防背题精确求解推理题，归入模型能力实测（不计入渠道总分）" },
-  vision: { badge: "scored", desc: "20 根 K 线收盘价求和；主分仅计识图连通性，精读归入模型能力实测" },
+  vision: { badge: "scored", desc: "20 根 K 线收盘价求和；Claude 5+ / GPT 6+ 旗舰模型两项全额计入主分（权重 15），其余模型主分仅计识图连通性" },
+  pelican: { badge: "unscored", desc: "复用前序 K 线识图上下文生成单文件内联 SVG 鹈鹕骑车循环动画并融入收盘价总和，支持沙箱 PPT 相册相似度匹配与反特调/JEV 诊断（暂不计分）" },
 };
 
 const samplePayload = (sections: "all" | string[], preset?: "fast" | "standard" | "deep") =>
@@ -180,7 +182,7 @@ const items: Item[] = [
       { name: "sections", type: "string | array", required: false, note: "不传、all，或板块数组。all 包含缓存、识图、厂商原厂协议与 Token 膨胀检测" },
       { name: "thinking", type: "string", required: false, note: "只适用于 claude- 前缀。全量检测会跳过其他模型；只选它会返回 400" },
       { name: "保留", type: "string", required: true, note: "持久化保留 30 天（重启不丢），可通过 report_url 分享和扫码验签，不入全站公共历史" },
-      { name: "总分", type: "number", required: true, note: "全量检测为渠道真实度总分（不含推理与识图精读，单列在 verdict.capability）；仅测 iq/vision 时返回能力分。知识截止日期与 Token 膨胀检测不进总分" },
+      { name: "总分", type: "number", required: true, note: "全量检测为渠道真实度总分（Claude 5+ / GPT 6+ 含 20 根 K 线识图能力权重 15，其余模型仅计识图连通；推理单列在 verdict.capability）；仅测 iq/vision 时返回能力分。知识截止日期与 Token 膨胀检测不进总分" },
     ],
     responses: [],
   },
@@ -409,17 +411,21 @@ const items: Item[] = [
       {
         code: "200",
         title: "验签结果",
-        note: "",
+        note: "sig 匹配重评前的原始签发时返回 verified=true、tampered=false、superseded=true，此时 score 为重评后的新分，原分见 original_score。",
         example: `{
   "verified": true,
   "tampered": false,
+  "superseded": true,
   "issuer": "chanshui.cc",
   "cert_no": "CS-20261213-B6C1D0E2",
   "report_id": "b6c1d0e29f4a4780a1b2c3d4e5f60718",
   "model": "claude-sonnet-5",
-  "score": 96,
+  "score": 41,
+  "original_score": 96,
   "mode": "channel",
-  "scoring_version": "2026-12-13-v11-channel-split",
+  "scoring_version": "2026-12-15-v13-rescore",
+  "original_scoring_version": "2026-12-14-v12-flagship-vision",
+  "rescored_at": "2026-12-15T02:00:00Z",
   "issued_at": "2026-12-13T12:00:00Z",
   "expires_at": 1798804800,
   "sig": "0123456789abcdef",
@@ -428,6 +434,11 @@ const items: Item[] = [
         fields: [
           { name: "verified", type: "boolean", required: true, note: "签名是否与官方服务端记录一致" },
           { name: "tampered", type: "boolean", required: true, note: "当传入的 sig 与官方记录不符时为 true" },
+          { name: "superseded", type: "boolean", required: false, note: "为 true 表示 sig 与原始签发一致、证书真实，但报告其后已按新检测规则重评；此时 score 为重评后的新分" },
+          { name: "score", type: "number", required: false, note: "报告当前总分（已重评时为重评后的新分）" },
+          { name: "original_score", type: "number", required: false, note: "重评前原始签发时的总分（仅 superseded 时返回）" },
+          { name: "original_scoring_version", type: "string", required: false, note: "重评前原始签发时的评分规则版本（仅 superseded 时返回）" },
+          { name: "rescored_at", type: "string", required: false, note: "报告按新规则重评的时间（RFC 3339，仅 superseded 时返回）" },
           { name: "cert_no", type: "string", required: true, note: "官方鉴定证书编号（CS-YYYYMMDD-XXXXXXXX）" },
           { name: "sig", type: "string", required: true, note: "官方签发的 16 位十六进制 HMAC 签章" },
           { name: "verify_url", type: "string", required: true, note: "带签章参数的官方溯源核验链接" },
@@ -547,7 +558,7 @@ export default function DocsPage() {
   const [current, setCurrent] = useState("create");
   const [status, setStatus] = useState("202");
   const [snippetLang, setSnippetLang] = useState<SnippetLang>("curl");
-  const [preset, setPreset] = useState<PresetId>("identity");
+  const [preset, setPreset] = useState<PresetId>("fast");
   const [origin, setOrigin] = useState(DEFAULT_ORIGIN);
   const [countState, setCountState] = useState<PublicCountState>({ status: "loading" });
   const [copied, setCopied] = useState("");
@@ -588,6 +599,7 @@ export default function DocsPage() {
       ["gpt_official", "GPT 官方协议"],
       ["iq", "推理表现"],
       ["vision", "识图能力"],
+      ["pelican", "鹈鹕骑车画图"],
     ],
     [],
   );
@@ -646,6 +658,23 @@ export default function DocsPage() {
   function choose(id: string) {
     setCurrent(id);
     history.replaceState(null, "", "#" + id);
+  }
+
+  function handleLangTabKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
+    if (!availableLangs.length) return;
+    const keys = ["ArrowLeft", "ArrowRight", "Home", "End"];
+    if (!keys.includes(event.key)) return;
+    event.preventDefault();
+    const idx = Math.max(0, availableLangs.findIndex((entry) => entry.id === activeLang));
+    let nextIdx = idx;
+    if (event.key === "ArrowRight") nextIdx = (idx + 1) % availableLangs.length;
+    else if (event.key === "ArrowLeft") nextIdx = (idx - 1 + availableLangs.length) % availableLangs.length;
+    else if (event.key === "Home") nextIdx = 0;
+    else if (event.key === "End") nextIdx = availableLangs.length - 1;
+    const nextLang = availableLangs[nextIdx].id;
+    setSnippetLang(nextLang);
+    const btn = event.currentTarget.querySelector<HTMLButtonElement>(`#lang-tab-${item.id}-${nextLang}`);
+    btn?.focus();
   }
 
   function handleStatusTabKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
@@ -721,7 +750,12 @@ export default function DocsPage() {
           >
             <i>Base URL</i>
             <code>{origin}</code>
-            <span>{copied === "base" ? t("已复制") : t("复制")}</span>
+            <span className="api-meta-copy">
+              <span className="api-copy-icon" aria-hidden="true">
+                <Icon name={copied === "base" ? "check" : "copy"} width={13} height={13} />
+              </span>
+              <span>{copied === "base" ? t("已复制") : t("复制")}</span>
+            </span>
           </button>
           <span className="api-meta-chip is-static">
             <i>{t("频率")}</i>
@@ -784,8 +818,16 @@ export default function DocsPage() {
             <div className="api-url">
               <b className={"verb-pill " + (item.method || "").toLowerCase()}>{item.method}</b>
               <code>{item.path}</code>
-              <button type="button" data-copied={copied === "path" ? "1" : "0"} onClick={() => copyText(item.path || "").then((ok) => ok && flash("path"))}>
-                {copied === "path" ? t("已复制") : t("复制路径")}
+              <button
+                type="button"
+                className="api-copy-btn"
+                data-copied={copied === "path" ? "1" : "0"}
+                onClick={() => copyText(item.path || "").then((ok) => ok && flash("path"))}
+              >
+                <span className="api-copy-icon" aria-hidden="true">
+                  <Icon name={copied === "path" ? "check" : "copy"} width={14} height={14} />
+                </span>
+                <span>{copied === "path" ? t("已复制") : t("复制路径")}</span>
               </button>
             </div>
           ) : null}
@@ -863,24 +905,6 @@ export default function DocsPage() {
             <section>
               <div className="api-block-head api-snippet-head">
                 <h3>{t("调用示例")}</h3>
-                <div className="api-snippet-controls">
-                  <div className="api-lang-tabs" role="tablist" aria-label={t("示例代码语言")}>
-                    {availableLangs.map((entry) => (
-                      <button
-                        key={entry.id}
-                        type="button"
-                        role="tab"
-                        aria-selected={activeLang === entry.id}
-                        onClick={() => setSnippetLang(entry.id)}
-                      >
-                        {entry.label}
-                      </button>
-                    ))}
-                  </div>
-                  <button type="button" data-copied={copied === "req" ? "1" : "0"} onClick={() => copyText(snippetCode).then((ok) => ok && flash("req"))}>
-                    {copied === "req" ? t("已复制") : t("复制")}
-                  </button>
-                </div>
               </div>
               {item.id === "create" ? (
                 <div className="api-preset-bar" role="group" aria-label={t("快捷场景预设")}>
@@ -898,7 +922,42 @@ export default function DocsPage() {
                   ))}
                 </div>
               ) : null}
-              <pre>{snippetCode}</pre>
+              <div className="api-code-frame">
+                <div className="api-code-bar">
+                  <div
+                    className="api-lang-tabs"
+                    role="tablist"
+                    aria-label={t("示例代码语言")}
+                    onKeyDown={handleLangTabKeyDown}
+                  >
+                    {availableLangs.map((entry) => (
+                      <button
+                        key={entry.id}
+                        id={`lang-tab-${item.id}-${entry.id}`}
+                        type="button"
+                        role="tab"
+                        aria-selected={activeLang === entry.id}
+                        tabIndex={activeLang === entry.id ? 0 : -1}
+                        onClick={() => setSnippetLang(entry.id)}
+                      >
+                        {entry.label}
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    className="api-copy-btn api-code-copy"
+                    data-copied={copied === "req" ? "1" : "0"}
+                    onClick={() => copyText(snippetCode).then((ok) => ok && flash("req"))}
+                  >
+                    <span className="api-copy-icon" aria-hidden="true">
+                      <Icon name={copied === "req" ? "check" : "copy"} width={14} height={14} />
+                    </span>
+                    <span>{copied === "req" ? t("已复制") : t("复制")}</span>
+                  </button>
+                </div>
+                <pre>{snippetCode}</pre>
+              </div>
             </section>
           ) : null}
           {item.responses.length ? (
@@ -951,11 +1010,29 @@ export default function DocsPage() {
                   </div>
                   <div className="api-block-head">
                     <h3>{t("示例")}</h3>
-                    <button type="button" data-copied={copied === "res" ? "1" : "0"} onClick={() => copyText(resp.example).then((ok) => ok && flash("res"))}>
-                      {copied === "res" ? t("已复制") : t("复制")}
-                    </button>
                   </div>
-                  <pre>{resp.example}</pre>
+                  <div className="api-code-frame">
+                    <div className="api-code-bar">
+                      <span className="api-code-lang">
+                        <i className={resp.code.startsWith("2") ? "is-ok" : "is-bad"} aria-hidden="true" />
+                        <span>{resp.code}</span>
+                        <span className="api-code-sep" aria-hidden="true">·</span>
+                        <span>{item.id === "badge" && resp.code === "200" ? "SVG" : "JSON"}</span>
+                      </span>
+                      <button
+                        type="button"
+                        className="api-copy-btn api-code-copy"
+                        data-copied={copied === "res" ? "1" : "0"}
+                        onClick={() => copyText(resp.example).then((ok) => ok && flash("res"))}
+                      >
+                        <span className="api-copy-icon" aria-hidden="true">
+                          <Icon name={copied === "res" ? "check" : "copy"} width={14} height={14} />
+                        </span>
+                        <span>{copied === "res" ? t("已复制") : t("复制")}</span>
+                      </button>
+                    </div>
+                    <pre>{resp.example}</pre>
+                  </div>
                 </div>
               ) : null}
             </section>

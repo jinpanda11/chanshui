@@ -748,10 +748,27 @@ test("GPT official card, channel chips, buying decision strip, and quick cert ac
   assert.match(html, /<i>GPT 官方协议<\/i><b>原厂官方<\/b>/);
   assert.match(html, /<i>服务档位<\/i><b>priority<\/b>/);
   assert.match(html, /<h3>GPT 官方协议<\/h3>/);
-  assert.match(html, /原厂官方 API/);
+  assert.match(html, /OpenAI 官方通道/);
   assert.match(html, /3 \/ 3/);
   assert.match(html, /class="sh-quick-actions"/);
   assert.match(html, /导出鉴定证书/);
   assert.match(html, /复制战报 MD/);
   assert.match(html, /class="results-disclosure-bar"/);
+  assert.match(html, /<path class="sh-arc-ticks" d="M 37\.35 106\.65 A 49 49 0 1 1 106\.65 106\.65"/);
+  assert.match(html, /class="sh-part" data-state="full" data-part="fingerprint" role="button" tabindex="0"/);
+  assert.match(html, /<section id="card-fingerprint" class="result-card">/);
+  assert.match(html, /<section id="card-gpt_official" class="result-card">/);
+
+  const compactHtml = render(gptVerdict, {
+    model: "gpt-5.4",
+    reportId: "a1".repeat(16),
+    createdAt: "2026-12-13T02:00:00Z",
+    siteAlias: "Official-1P",
+    onOpenCertModal: () => {},
+    compactQuickActions: true,
+  });
+  assert.doesNotMatch(compactHtml, /class="sh-quick-actions"/);
+  assert.doesNotMatch(compactHtml, /导出鉴定证书/);
+  assert.doesNotMatch(compactHtml, /预览证书/);
+  assert.doesNotMatch(compactHtml, /复制战报 MD/);
 });

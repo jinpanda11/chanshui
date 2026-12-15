@@ -14,6 +14,7 @@ export interface DetectRequest {
   conversation?: boolean;
   claude_deep?: boolean;
   force_cache?: boolean;
+  pelican?: boolean;
   iq_vision_only?: boolean;
 }
 export interface Metrics {
@@ -98,6 +99,8 @@ export interface KnowledgeVerdict {
   total?: number;
   web_suspect?: string;
   gap_note?: string;
+  expected_min?: string;
+  baseline_note?: string;
   raw?: string;
   reason: string;
   protocol: string;
@@ -162,6 +165,87 @@ export interface VisionVerdict {
   question?: Question;
   note?: string;
   error?: string;
+}
+export interface PelicanKLineBinding {
+  mode: "kline_vision" | "dynamic_code" | string;
+  expected?: string;
+  vision_answer?: string;
+  found: boolean;
+  placement: "integrated" | "caption_only" | "missing" | string;
+  status:
+    | "integrated"
+    | "integrated_model_sum"
+    | "corrected"
+    | "caption_only"
+    | "missing"
+    | "dynamic_integrated"
+    | string;
+}
+export interface PelicanJEVFlag {
+  code: string;
+  severity: "warn" | "confirmed" | string;
+  title: string;
+  detail: string;
+}
+export interface PelicanMatchBrief {
+  report_id: string;
+  model: string;
+  similarity: number;
+  skeleton_similarity?: number;
+  same_model: boolean;
+  score?: number | null;
+  created_at?: string;
+}
+export interface PelicanVerdict {
+  status: "ok" | "invalid_svg" | "blocked" | "error" | string;
+  has_svg: boolean;
+  has_animation: boolean;
+  element_count: number;
+  html_bytes: number;
+  viewbox?: string;
+  ms: number;
+  protocol?: string;
+  palette?: string[];
+  kline_binding: PelicanKLineBinding;
+  jev_flags?: PelicanJEVFlag[];
+  confirmed_static_replay?: boolean;
+  best_match?: PelicanMatchBrief | null;
+  same_model_count: number;
+  external_stripped?: boolean;
+  stop_reason?: string;
+  truncated?: boolean;
+  note?: string;
+  error?: string;
+}
+export interface PelicanSlide {
+  report_id: string;
+  model: string;
+  created_at: string;
+  score?: number | null;
+  similarity?: number | null;
+  skeleton_similarity?: number | null;
+  same_model: boolean;
+  has_svg: boolean;
+  has_animation: boolean;
+  element_count: number;
+  html_bytes: number;
+  ms?: number;
+  palette?: string[];
+  kline_status?: string;
+  kline_expected?: string;
+  kline_binding?: PelicanKLineBinding | null;
+  jev_flags?: PelicanJEVFlag[];
+  stop_reason?: string;
+  truncated?: boolean;
+  html: string;
+}
+export interface PelicanGalleryResponse {
+  report_id: string;
+  model: string;
+  mine: PelicanSlide;
+  best_match?: PelicanSlide | null;
+  peers: PelicanSlide[];
+  same_model_total: number;
 }
 export interface ConversationTurn {
   index: number;
@@ -341,10 +425,12 @@ export interface GPTOfficialCheck {
 export interface GPTOfficialVerdict {
   model?: string;
   status: "official" | "suspicious" | "unofficial" | "unknown" | string;
+  channel_mode?: "official_api" | "official_codex" | "unknown" | string;
   service_tier?: string;
   softland_detected?: boolean;
   hard_passed: number;
   hard_total: number;
+  legacy_total_score?: number;
   checks?: GPTOfficialCheck[];
   summary?: string;
   reason?: string;
@@ -374,6 +460,23 @@ export interface VerifyReportResponse {
   verify_url?: string;
   status?: string;
   error?: string;
+  /** true when sig matches the original issuance but the report was rescored afterwards; score is the new value. */
+  superseded?: boolean;
+  original_score?: number;
+  original_scoring_version?: string;
+  rescored_at?: string;
+}
+export interface RescoreInfo {
+  version: string;
+  at: string;
+  mode: "anticheat" | "full" | string;
+  from_score: number;
+  from_scoring_version: string;
+  to_score: number;
+  /** anticheat signal codes newly hit by the rescore */
+  added?: string[] | null;
+  /** anticheat signal codes cleared by the rescore */
+  removed?: string[] | null;
 }
 export interface DetectVerdict {
   timing?: { started_at: string; finished_at?: string; total_ms: number; last_run_ms: number; runs: number };
@@ -390,9 +493,11 @@ export interface DetectVerdict {
   knowledge?: KnowledgeVerdict | null;
   token_inflation?: TokenInflationVerdict | null;
   vision?: VisionVerdict | null;
+  pelican?: PelicanVerdict | null;
   conversation?: ConversationVerdict | null;
   integrity?: IntegrityVerdict | null;
   anticheat?: AntiCheatVerdict | null;
+  rescore?: RescoreInfo | null;
   total?: TotalVerdict | null;
   capability?: CapabilitySummary | null;
   cache?: {
@@ -808,6 +913,12 @@ export const startDetect = (q: DetectRequest) =>
     control_token: string;
     expires_at: number;
   }>("/api/detect", q);
+export const retryDetect = (id: string, key: string, token: string) =>
+  request<{ task_id: string }>(
+    "/api/detect/" + encodeURIComponent(id) + "/retry",
+    { key },
+    token,
+  );
 export const getDetect = (id: string, signal?: AbortSignal, token?: string) =>
   request<DetectTask>("/api/detect/" + encodeURIComponent(id), undefined, token, signal);
 export const getBankStats = (signal?: AbortSignal) =>
@@ -852,6 +963,13 @@ export const getDetection = (id: number, signal?: AbortSignal, token?: string) =
   request<SavedReport>("/api/history/" + id, undefined, token, signal);
 export const getReport = (id: string, signal?: AbortSignal, token?: string) =>
   request<SavedReport>("/api/reports/" + encodeURIComponent(id), undefined, token, signal);
+export const getReportPelican = (id: string, signal?: AbortSignal) =>
+  request<PelicanGalleryResponse>(
+    `/api/reports/${encodeURIComponent(id)}/pelican`,
+    undefined,
+    undefined,
+    signal,
+  );
 export const verifyReport = (id: string, sig?: string, signal?: AbortSignal) =>
   request<VerifyReportResponse>(
     `/api/reports/${encodeURIComponent(id)}/verify${sig ? "?sig=" + encodeURIComponent(sig) : ""}`,

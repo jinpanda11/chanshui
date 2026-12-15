@@ -163,7 +163,7 @@ test("ReportStage, ReportShare, and ResultSkeleton render clean geometry, labels
   assert.match(shareHtml, /type="button"/);
   assert.match(shareHtml, />Copy ID</);
   assert.match(shareHtml, />Copy link</);
-  assert.match(shareHtml, />Standalone</);
+  assert.doesNotMatch(shareHtml, />Standalone</);
   assert.match(shareHtml, /class="report-share-status" data-visible="false" role="status"/);
 
   const ResultSkeleton = loadWithMockedI18n("../components/ResultSkeleton.tsx", "en").default;
@@ -348,12 +348,33 @@ test("history/page.tsx renders boot and index loading states without throwing", 
         ...H_DEFAULT,
         [
           { report_id: "b2".repeat(16), id: 7, created_at: "2026-11-27T12:30:00Z", model: "claude-opus-4-6", iq_score: 95, total_score: 96, family: "claude", thinking_pass: true },
-          { report_id: "c3".repeat(16), id: 8, created_at: "2026-11-27T12:35:00Z", model: "gpt-5.4", iq_score: 92, total_score: 94, family: "gpt", thinking_pass: null },
+          { report_id: "c3".repeat(16), id: 8, created_at: "2026-11-27T12:35:00Z", model: "gpt-5.4", iq_score: 74, total_score: 74, family: "gpt", thinking_pass: null },
+          { report_id: "d4".repeat(16), id: 9, created_at: "2026-11-27T12:40:00Z", model: "deepseek-r1", iq_score: 52, total_score: 52, family: "deepseek", thinking_pass: false },
+          { report_id: "e5".repeat(16), id: 10, created_at: "2026-11-27T12:45:00Z", model: "kimi-k2", iq_score: 90, total_score: 90, family: "kimi", anticheat_detected: true },
         ],
         "",
         0,
       ],
-      check: /class="pk-toolbar"[\s\S]*href="\/history\?id=b2b2[\s\S]*claude-opus-4-6/,
+      check: /class="report-index-filter"[\s\S]*class="pk-toolbar"[\s\S]*href="\/history\?id=b2b2[\s\S]*class="report-index-score is-pill" data-tone="ok">96<[\s\S]*claude-opus-4-6[\s\S]*class="report-index-score is-pill" data-tone="warn">74<[\s\S]*class="report-index-score is-pill" data-tone="bad">52<[\s\S]*class="report-index-score is-pill" data-tone="bad">90</,
+    },
+    {
+      name: "filtered-empty",
+      states: [
+        ...H_DEFAULT,
+        [
+          { report_id: "b2".repeat(16), id: 7, created_at: "2026-11-27T12:30:00Z", model: "claude-opus-4-6", iq_score: 95, total_score: 96, family: "claude", thinking_pass: true },
+        ],
+        "",
+        0,
+        {},
+        [],
+        false,
+        false,
+        "",
+        null,
+        "nonexistent-model-xyz",
+      ],
+      check: /class="report-index-filter-count">0 \/ 1<[\s\S]*class="report-index-empty is-filter-empty"[\s\S]*No matching audits[\s\S]*>Clear filter<\/button>/,
     },
     {
       name: "detail-export",
@@ -381,7 +402,8 @@ test("history/page.tsx renders boot and index loading states without throwing", 
         null,
         "",
       ],
-      check: /class="report-header-alias is-pill">Relay-A<[\s\S]*class="btn-primary report-cert-primary"[\s\S]*class="report-actions"[\s\S]*>Export report<\/span>/,
+      check: /class="hero-card is-report-loaded"[\s\S]*class="report-lookup-bar"[\s\S]*class="report-retest-link"[\s\S]*class="report-lookup-toggle"[\s\S]*class="report-header-alias is-pill">Relay-A<[\s\S]*class="btn-primary report-cert-primary"[\s\S]*class="btn-secondary report-copy-md"[\s\S]*class="btn-secondary report-export-json"/,
+      forbid: /class="report-actions"|class="sh-quick-actions"/,
     },
   ];
 
@@ -408,6 +430,9 @@ test("history/page.tsx renders boot and index loading states without throwing", 
     }).default;
     const out = renderToStaticMarkup(React.createElement(HistoryScenario));
     assert.match(out, scenario.check, `Scenario ${scenario.name} failed`);
+    if (scenario.forbid) {
+      assert.doesNotMatch(out, scenario.forbid, `Scenario ${scenario.name} matched forbidden pattern`);
+    }
     assert.doesNotMatch(out, /Retry failed/, `Scenario ${scenario.name} must not expose Retry`);
   }
 });
@@ -608,6 +633,25 @@ test("ReportShare with expiresAt=0 does not render literal 0, and report.css con
   assert.match(reportCss, /\.provenance-banner\.is-verified/);
   assert.match(reportCss, /\.cert-modal-backdrop/);
   assert.match(reportCss, /\.pk-table/);
+  assert.doesNotMatch(reportCss, /var\(--ink-muted\)/, "report.css must not reference undefined --ink-muted");
+  assert.doesNotMatch(reportCss, /var\(--shadow-lg/, "report.css must not reference undefined --shadow-lg");
+  assert.doesNotMatch(reportCss, /#0b0e14/i, "report.css must not hardcode #0b0e14 modal backdrop");
+  assert.match(reportCss, /\.cert-modal-backdrop,\s*\.pk-modal-backdrop\s*\{[\s\S]*z-index:\s*var\(--z-dialog\);[\s\S]*report-backdrop-in 160ms ease-out/);
+  assert.match(reportCss, /\.cert-modal,\s*\.pk-modal\s*\{[\s\S]*box-shadow:\s*var\(--shadow-popover\);[\s\S]*transform-origin:\s*center;[\s\S]*report-dialog-in 200ms var\(--ease-out\)/);
+  assert.match(reportCss, /html\[data-mode="dark"\] \.sh-arc-track,\s*html\[data-mode="dark"\] \.sh-arc-ticks\s*\{[\s\S]*color-mix\(in srgb, var\(--line-strong\) 65%, transparent\)/);
+  assert.match(reportCss, /@media \(hover: hover\) and \(pointer: fine\)/);
+  assert.match(reportCss, /:active:not\(:disabled\)[\s\S]*transform:\s*scale\(0\.97\)/);
+  for (const sel of [
+    ".pk-select-btn:focus-visible",
+    ".site-alias-pill:focus-visible",
+    ".cert-modal-close:focus-visible",
+    ".cert-theme-toggle button:focus-visible",
+    ".conv-detail-close:focus-visible",
+    ".report-index a:focus-visible",
+    ".sh-part:focus-visible",
+  ]) {
+    assert.ok(reportCss.includes(sel), `report.css missing focus-visible rule for ${sel}`);
+  }
 });
 
 test("ProvenanceBanner renders verified, tampered, loading, and error states in en", () => {
@@ -683,4 +727,81 @@ test("ReportShare renders Certificate PNG export controls, alias pill, provenanc
   assert.match(html, /Copy Badge SVG/);
   assert.match(html, /Export JSON/);
   assert.match(html, /<svg[^>]*aria-label="QR Code"/);
+});
+
+test("ResultCards renders GPTOfficialCard with channel_mode badge, new structural checks, and soft legacy checks without red fail badges", () => {
+  const ResultCardsZh = loadWithMockedI18n("../components/ResultCards.tsx", "zh").default;
+  const ResultCardsEn = loadWithMockedI18n("../components/ResultCards.tsx", "en").default;
+
+  const codexVerdict = {
+    protocol: "openai",
+    gpt_official: {
+      model: "gpt-5.4",
+      status: "official",
+      channel_mode: "official_codex",
+      service_tier: "default",
+      softland_detected: false,
+      hard_passed: 3,
+      hard_total: 3,
+      summary: "核心协议校验 3/3 全部通过（Codex OAuth / 官方网关适配）（service_tier=default），符合 OpenAI Responses 官方协议特征。",
+      checks: [
+        { name: "responses_wire", title: "Responses 原生协议", pass: true, detail: "SSE 协议完整（response.completed，id=resp_abc，in=5071，out=40，items=msg_，seq=4，含 Codex 默认指令，x-codex-turn-state）" },
+        { name: "input_strictness", title: "输入结构校验", pass: true, detail: "HTTP 400 严格拒绝非法 input content part (type=invalid_part_probe)（invalid_request_error）" },
+        { name: "protocol_strictness", title: "协议枚举校验", pass: true, detail: "HTTP 400 严格拒绝非法协议枚举 (text.format.type / include)（invalid_value）" },
+        { name: "param_passthrough", title: "采样参数透传", pass: false, soft: true, detail: "越界采样参数（temperature=99, top_p=5）已被网关剥离并返回 HTTP 200（常见于 Codex OAuth / 推理模型适配，参考项不扣分）" },
+        { name: "service_tier", title: "服务档位回显", pass: true, soft: true, detail: "service_tier=default" },
+        { name: "encrypted_reasoning", title: "加密推理块支持", pass: true, soft: true, detail: "返回原生 reasoning 推理块（rs_，未回显 encrypted_content）" },
+      ],
+    },
+  };
+
+  const zhHtml = renderToStaticMarkup(
+    React.createElement(ResultCardsZh, { verdict: codexVerdict, model: "gpt-5.4", loading: false }),
+  );
+  assert.match(zhHtml, /通道模式[\s\S]*?Codex OAuth \/ 官方网关/);
+  assert.match(zhHtml, /服务档位[\s\S]*?default/);
+  assert.match(zhHtml, /输入结构校验<\/i><b class="ok">通过<\/b>/);
+  assert.match(zhHtml, /协议枚举校验<\/i><b class="ok">通过<\/b>/);
+  assert.match(zhHtml, /采样参数透传<\/i><b class="skip">参考<\/b>/);
+  assert.doesNotMatch(zhHtml, /<b class="no">未通过<\/b>/);
+
+  const enHtml = renderToStaticMarkup(
+    React.createElement(ResultCardsEn, { verdict: codexVerdict, model: "gpt-5.4", loading: false }),
+  );
+  assert.match(enHtml, /Channel mode[\s\S]*?Codex OAuth \/ Official Gateway/);
+  assert.match(enHtml, /Input schema strictness<\/i><b class="ok">/);
+  assert.match(enHtml, /Protocol enum strictness<\/i><b class="ok">/);
+  assert.match(enHtml, /Sampling passthrough<\/i><b class="skip">/);
+  assert.doesNotMatch(enHtml, /[\u4e00-\u9fff]/, "English GPTOfficialCard must not leak Chinese characters");
+
+  // Reconciled legacy v0.1.110 report: param_strictness & reasoning_effort marked soft:true never show red "no"
+  const reconciledLegacy = {
+    protocol: "openai",
+    gpt_official: {
+      model: "gpt-5.4",
+      status: "official",
+      channel_mode: "official_codex",
+      service_tier: "default",
+      softland_detected: false,
+      hard_passed: 1,
+      hard_total: 1,
+      legacy_total_score: 90,
+      summary: "核心协议校验 1/1 全部通过（Codex OAuth / 官方网关适配）（service_tier=default），符合 OpenAI Responses 官方协议特征。",
+      checks: [
+        { name: "responses_wire", title: "Responses 原生协议", pass: true, detail: "SSE 协议完整（response.completed，id=resp_old，in=5071，out=40）" },
+        { name: "param_strictness", title: "参数边界校验", pass: false, soft: true, detail: "越界采样参数（temperature=99, top_p=5）已被网关剥离并返回 HTTP 200（常见于 Codex OAuth / 推理模型适配，已按新口径转为参考项不扣分）" },
+        { name: "reasoning_effort", title: "推理参数支持", pass: false, soft: true, detail: "非法 reasoning.effort 经网关归一化并返回 HTTP 200（常见于 Codex OAuth / 跨模型网关适配，已按新口径转为参考项不扣分）" },
+      ],
+    },
+  };
+  const legacyZh = renderToStaticMarkup(
+    React.createElement(ResultCardsZh, { verdict: reconciledLegacy, model: "gpt-5.4", loading: false }),
+  );
+  assert.match(legacyZh, /参数边界校验<\/i><b class="skip">参考<\/b>/);
+  assert.match(legacyZh, /推理参数支持<\/i><b class="skip">参考<\/b>/);
+  assert.doesNotMatch(legacyZh, /<b class="no">未通过<\/b>/);
+  const legacyEn = renderToStaticMarkup(
+    React.createElement(ResultCardsEn, { verdict: reconciledLegacy, model: "gpt-5.4", loading: false }),
+  );
+  assert.doesNotMatch(legacyEn, /[\u4e00-\u9fff]/, "English reconciled legacy GPTOfficialCard must not leak Chinese");
 });
