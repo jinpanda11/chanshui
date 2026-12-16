@@ -11,6 +11,7 @@ import (
 	"github.com/kiss-kedaya/chanshui/internal/gateway"
 	"github.com/kiss-kedaya/chanshui/internal/gptcheck"
 	"github.com/kiss-kedaya/chanshui/internal/history"
+	"github.com/kiss-kedaya/chanshui/internal/identity"
 	"github.com/kiss-kedaya/chanshui/internal/kimicheck"
 
 	"context"
@@ -23,9 +24,11 @@ import (
 	"github.com/kiss-kedaya/chanshui/internal/knowledge"
 	"github.com/kiss-kedaya/chanshui/internal/thinking"
 	"github.com/kiss-kedaya/chanshui/internal/tokeninflation"
+	"github.com/kiss-kedaya/chanshui/internal/tokenizer"
 	"log"
 	"math"
 	"math/rand"
+	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
@@ -97,6 +100,70 @@ func (a kimiAdapter) PostChatRaw(ctx context.Context, path string, body map[stri
 		SSEData:     raw.SSEData,
 		Ms:          raw.Ms,
 		Err:         raw.Err,
+	}, nil
+}
+
+type tokenizerAdapter struct {
+	g gateway.Client
+}
+
+func (a tokenizerAdapter) ProbeTokenizerInput(ctx context.Context, model, prompt string, timeoutSeconds int) (tokenizer.ProbeReply, error) {
+	c := a.g
+	c.NoRetry = true
+	m, err := c.CallMessages(ctx, gateway.CallRequest{
+		Model:                 model,
+		Prompt:                prompt,
+		MaxTokens:             16,
+		SuppressDefaultEffort: true,
+		TimeoutSeconds:        timeoutSeconds,
+	})
+	if err != nil {
+		return tokenizer.ProbeReply{Status: m.Status, Err: err.Error()}, err
+	}
+	if m.Status != 200 {
+		msg := m.Err
+		if msg == "" {
+			msg = fmt.Sprintf("HTTP %d", m.Status)
+		}
+		return tokenizer.ProbeReply{Status: m.Status, Err: msg}, fmt.Errorf("%s", msg)
+	}
+	totalIn := m.RawInputTokens
+	if totalIn <= 0 || strings.EqualFold(m.Protocol, "messages") {
+		totalIn = m.InputTokens + m.CacheRead + m.CacheCreation5m + m.CacheCreation1h
+	}
+	return tokenizer.ProbeReply{
+		InputTokens: totalIn,
+		HasUsage:    m.UsagePresent && totalIn > 0,
+		Status:      m.Status,
+		Err:         m.Err,
+	}, nil
+}
+
+type identityAdapter struct {
+	g gateway.Client
+}
+
+func (a identityAdapter) PostMessagesRaw(ctx context.Context, body map[string]any, beta string, timeoutSeconds int) (identity.RawResponse, error) {
+	raw, err := a.g.PostMessagesRaw(ctx, body, beta, timeoutSeconds)
+	if err != nil {
+		return identity.RawResponse{}, err
+	}
+	return identity.RawResponse{
+		Status: raw.Status,
+		Body:   raw.RawBody,
+		Err:    raw.Err,
+	}, nil
+}
+
+func (a identityAdapter) PostChatRaw(ctx context.Context, path string, body map[string]any, timeoutSeconds int) (identity.RawResponse, error) {
+	raw, err := a.g.PostChatRaw(ctx, path, body, timeoutSeconds)
+	if err != nil {
+		return identity.RawResponse{}, err
+	}
+	return identity.RawResponse{
+		Status: raw.Status,
+		Body:   raw.Body,
+		Err:    raw.Err,
 	}, nil
 }
 
@@ -215,16 +282,17 @@ func (s *Server) numeric(ctx context.Context, g gateway.Client, q Request) (any,
 }
 
 type dynamicTrapRun struct {
-	trap   fingerprint.DynamicTrap
-	out    fingerprint.Output
-	ev     map[string]any
-	nums   []int
-	eval   dynamicTrapEval
-	ms     int64
-	status int
-	usable bool
-	err    string
-	attr   fingerprint.Attribution
+	trap    fingerprint.DynamicTrap
+	out     fingerprint.Output
+	ev      map[string]any
+	nums    []int
+	eval    dynamicTrapEval
+	ms      int64
+	status  int
+	usable  bool
+	runaway bool
+	err     string
+	attr    fingerprint.Attribution
 }
 
 func evalConfirmedTrapExposure(model, claimedFamily string, outs []fingerprint.Output, bank *fingerprint.Bank, minOutputs int) map[string]any {
@@ -610,6 +678,8 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 	if t.Verdict.Timing != nil {
 		previousMs, runs = t.Verdict.Timing.TotalMs, t.Verdict.Timing.Runs
 	}
+	wasPreflightAborted := strings.TrimSpace(t.Verdict.AbortError) != ""
+	t.Verdict.AbortError = ""
 	t.Verdict.Timing = &Timing{StartedAt: started.UTC().Format(time.RFC3339Nano), TotalMs: previousMs, Runs: runs + 1}
 	if t.Verdict.Usage != nil {
 		t.baseUsage = *t.Verdict.Usage
@@ -637,12 +707,13 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 		}
 		t.mu.Unlock()
 	}
-	if clientErr == nil && (selected == nil || (t.Source != "api" && runs == 0 && len(t.Verdict.Sections) > 0)) {
-		// Full fresh runs and scoped web runs (e.g. iq_vision_only) run one tiny
-		// preflight check; retries restore Verdict.ClientMimic and public API section calls skip it.
+	if clientErr == nil && (selected == nil || wasPreflightAborted || (t.Source != "api" && runs == 0 && len(t.Verdict.Sections) > 0)) {
+		// Full fresh runs, retries of preflight-aborted tasks, and scoped web runs
+		// run one tiny preflight check; partial retries restore Verdict.ClientMimic
+		// and public API section calls skip it.
 		mimicMode, mimicNote, abortMsg := s.preflight(ctx, &g, q)
 		if abortMsg != "" {
-			s.abortTask(t, redact(abortMsg, q.Key))
+			s.abortTask(t, redact(abortMsg, q.Key), started, previousMs)
 			return
 		}
 		if mimicMode != "" {
@@ -716,6 +787,10 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 				t.Verdict.KimiKVV = result
 			case "gpt_official":
 				t.Verdict.GPTOfficial = result
+			case "tokenizer":
+				t.Verdict.Tokenizer = result
+			case "identity_signals":
+				t.Verdict.IdentitySignals = result
 			case "vision":
 				t.Verdict.Vision = result
 			case "pelican":
@@ -817,6 +892,10 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 	}
 	if gateway.IsDeepSeek(q.Model) {
 		job("deepseek_official", func() (any, error) {
+			dsProtocol := g.ProtocolFor(q.Model)
+			if strings.EqualFold(dsProtocol, "messages") || hasAnthropicEndpoint(g.BaseURL) {
+				return deepseekcheck.SkippedProtocolVerdict(dsProtocol), nil
+			}
 			select {
 			case <-toolsDone:
 			case <-ctx.Done():
@@ -859,6 +938,14 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 		if e != nil {
 			return v, e
 		}
+		return v, nil
+	})
+	job("tokenizer", func() (any, error) {
+		v := tokenizer.Run(ctx, tokenizerAdapter{cloneClientIdentity(g)}, s.currentTokenizerBank(), q.Model, tokenizer.Options{
+			Concurrency:    4,
+			MaxProbes:      12,
+			TimeoutSeconds: q.Timeout,
+		})
 		return v, nil
 	})
 	var iqWG sync.WaitGroup
@@ -923,8 +1010,14 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 		iqWG.Wait()
 		close(iqDone)
 	}()
-	if gateway.IsClaude(q.Model) {
+	var (
+		thinkingSigMu sync.Mutex
+		thinkingSig   string
+	)
+	thinkingDone := make(chan struct{})
+	if gateway.IsClaude(q.Model) && (selected == nil || selected["thinking"]) {
 		job("thinking", func() (any, error) {
+			defer close(thinkingDone)
 			adapter := thinkAdapter{g, q.Timeout}
 			if hasIQ {
 				select {
@@ -941,6 +1034,11 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 					if e != nil {
 						return map[string]string{"error": e.Error(), "reason": "请求失败，不能据此判定思考被清空"}, e
 					}
+					if v.Signature != "" {
+						thinkingSigMu.Lock()
+						thinkingSig = v.Signature
+						thinkingSigMu.Unlock()
+					}
 					return v, nil
 				}
 			}
@@ -948,6 +1046,51 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 			if e != nil {
 				return map[string]string{"error": e.Error(), "reason": "请求失败，不能据此判定思考被清空"}, e
 			}
+			if v.Signature != "" {
+				thinkingSigMu.Lock()
+				thinkingSig = v.Signature
+				thinkingSigMu.Unlock()
+			}
+			return v, nil
+		})
+	} else {
+		close(thinkingDone)
+	}
+	if idFam := identity.IsSupportedModel(q.Model); idFam != "" {
+		job("identity_signals", func() (any, error) {
+			var sigs []string
+			if idFam == "claude" {
+				select {
+				case <-thinkingDone:
+				case <-ctx.Done():
+					return identity.Verdict{Family: "claude", Status: "skipped", Reason: "任务已取消，跳过物理身份信号探测。"}, nil
+				}
+				thinkingSigMu.Lock()
+				if thinkingSig != "" {
+					sigs = append(sigs, thinkingSig)
+				}
+				thinkingSigMu.Unlock()
+				t.mu.Lock()
+				if len(sigs) == 0 {
+					if m, ok := t.Verdict.Thinking.(map[string]any); ok {
+						if sig, _ := m["signature"].(string); sig != "" {
+							sigs = append(sigs, sig)
+						}
+					}
+				}
+				for _, ans := range t.answers {
+					if ans.Signature != "" {
+						sigs = append(sigs, ans.Signature)
+					}
+				}
+				t.mu.Unlock()
+			}
+			v := identity.Run(ctx, identityAdapter{cloneClientIdentity(g)}, q.Model, identity.Options{
+				Protocol:         g.ProtocolFor(q.Model),
+				ThinkingSigs:     sigs,
+				TimeoutSeconds:   q.Timeout,
+				HasAnthropicPath: hasAnthropicEndpoint(g.BaseURL),
+			})
 			return v, nil
 		})
 	}
@@ -1158,6 +1301,15 @@ func (s *Server) run(ctx context.Context, t *Task, q Request, selected map[strin
 
 const fpReplayBackfillStateKey = "fp_replay_index_v01119_v1"
 
+func hasAnthropicEndpoint(baseURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return false
+	}
+	p := strings.ToLower(strings.Trim(u.Path, "/"))
+	return p == "anthropic" || strings.HasPrefix(p, "anthropic/") || strings.HasSuffix(p, "/anthropic") || strings.Contains(p, "/anthropic/")
+}
+
 func extractFingerprintSamplesFromVerdict(rawFP any) []history.FingerprintSample {
 	fp, ok := decodeInto[acFingerprint](rawFP)
 	if !ok || len(fp.Evidence) == 0 {
@@ -1170,7 +1322,13 @@ func extractFingerprintSamplesFromVerdict(rawFP any) []history.FingerprintSample
 		}
 		text := ev.Answer
 		if ev.Trap && ev.Anchor != "" {
-			text = fingerprint.StripAnchor(text, ev.Anchor)
+			if !fingerprint.HasAnchor(text, ev.Anchor) && ev.AnchorPos > 0 {
+				if _, matched := fingerprint.LocateNearMissAnchor(text, ev.Anchor, ev.TrapRuleKind, ev.AnchorPos, ev.TrapLiteralHint); matched != "" {
+					text = fingerprint.StripAnchor(text, matched)
+				}
+			} else {
+				text = fingerprint.StripAnchor(text, ev.Anchor)
+			}
 		}
 		nums := fingerprint.ParseNumbers(text)
 		if len(nums) >= 120 {
@@ -1494,6 +1652,8 @@ func (s *Server) preflight(ctx context.Context, g *gateway.Client, q Request) (m
 		return "", "", "整单失败：" + preflightErr
 	case m.Status == 404 && strings.Contains(strings.ToLower(m.Err), "model"):
 		return "", "", "整单失败：" + preflightErr
+	case m.Status == 0 && ctx.Err() == nil && isHardDeadHostError(m.Err):
+		return "", "", "整单失败：" + preflightErr
 	}
 	return "", "", ""
 }
@@ -1537,6 +1697,7 @@ func isHardDeadHostError(errText string) bool {
 	for _, kw := range []string{
 		"no such host",
 		"connection refused",
+		"actively refused",
 		"connection reset by peer",
 		"wsarecv: an existing connection was forcibly closed",
 		"no route to host",
@@ -1553,7 +1714,8 @@ func isHardDeadHostError(errText string) bool {
 }
 
 // abortTask marks every unfinished probe with the preflight error.
-func (s *Server) abortTask(t *Task, msg string) {
+func (s *Server) abortTask(t *Task, msg string, started time.Time, previousMs int64) {
+	now := time.Now()
 	t.mu.Lock()
 	for i := range t.Probes {
 		if t.Probes[i].Status == "queued" || t.Probes[i].Status == "running" {
@@ -1561,11 +1723,19 @@ func (s *Server) abortTask(t *Task, msg string) {
 			t.Probes[i].Error = msg
 		}
 	}
+	t.Verdict.AbortError = msg
 	if t.Verdict.Timing != nil {
-		t.Verdict.Timing.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
+		t.Verdict.Timing.FinishedAt = now.UTC().Format(time.RFC3339Nano)
+		lastMs := now.Sub(started).Milliseconds()
+		if lastMs < 0 {
+			lastMs = 0
+		}
+		t.Verdict.Timing.LastRunMs = lastMs
+		t.Verdict.Timing.TotalMs = previousMs + lastMs
 	}
+	t.refreshUsageLocked()
 	t.Status = "partial"
-	t.finished = time.Now()
+	t.finished = now
 	t.mu.Unlock()
 	s.persist(t)
 }

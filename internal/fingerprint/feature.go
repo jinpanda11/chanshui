@@ -15,7 +15,10 @@ const (
 	OrderedBlockDim = 74
 )
 
-var numberPattern = regexp.MustCompile("[0-9]+")
+var (
+	numberPattern   = regexp.MustCompile("[0-9]+")
+	nearMissTokenRe = regexp.MustCompile(`\b[A-Z][A-Z0-9-]{2,7}[A-Z0-9]\b`)
+)
 
 func ParseNumbers(text string) []int {
 	var best, cur []int
@@ -175,6 +178,185 @@ func LocateAnchor(text, anchor string) AnchorLocation {
 		}
 	}
 	return best
+}
+
+func isUpperASCII(b byte) bool { return b >= 'A' && b <= 'Z' }
+func isDigitASCII(b byte) bool { return b >= '0' && b <= '9' }
+
+func isNearMissToken(tok, anchor, ruleKind, literalHint string) bool {
+	if tok == "" || strings.EqualFold(tok, anchor) || strings.Contains(tok, "--") {
+		return false
+	}
+	compact := strings.ReplaceAll(tok, "-", "")
+	if compact == "" {
+		return false
+	}
+	if literalHint != "" && strings.EqualFold(compact, literalHint) {
+		return false
+	}
+	switch ruleKind {
+	case DynamicTrapRuleArithTag:
+		// Anchor is 2 uppercase letters + 2 digits (e.g. KR96); accept the exact
+		// same 2-letter uppercase prefix followed by 2..4 digits, with optional
+		// single hyphens (e.g. KR-96, KR8496, UQ3443, KR86).
+		if len(anchor) != 4 || !isUpperASCII(anchor[0]) || !isUpperASCII(anchor[1]) ||
+			!isDigitASCII(anchor[2]) || !isDigitASCII(anchor[3]) {
+			return false
+		}
+		if len(compact) < 4 || len(compact) > 6 || compact[:2] != anchor[:2] {
+			return false
+		}
+		for i := 2; i < len(compact); i++ {
+			if !isDigitASCII(compact[i]) {
+				return false
+			}
+		}
+		return true
+	case DynamicTrapRuleAcronym, DynamicTrapRuleReverse:
+		// Anchor is 4 uppercase letters (e.g. LJQB / GJUP); accept a 4-letter
+		// uppercase token (optionally hyphenated like G-J-U-P or JU-GP, never
+		// matching literalHint) with edit distance <= 2 OR >= 3 shared letters
+		// (multiset intersection, e.g. JLPB shares L,J,B; JU-GP shares G,J,U,P).
+		if len(anchor) != 4 || len(compact) != 4 {
+			return false
+		}
+		for i := 0; i < 4; i++ {
+			if !isUpperASCII(anchor[i]) || !isUpperASCII(compact[i]) {
+				return false
+			}
+		}
+		return levenshteinASCII(compact, anchor) <= 2 || sharedUpperLetterCount(compact, anchor) >= 3
+	default:
+		return false
+	}
+}
+
+func levenshteinASCII(a, b string) int {
+	if len(a) == 0 {
+		return len(b)
+	}
+	if len(b) == 0 {
+		return len(a)
+	}
+	prev := make([]int, len(b)+1)
+	cur := make([]int, len(b)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(a); i++ {
+		cur[0] = i
+		for j := 1; j <= len(b); j++ {
+			cost := 1
+			if a[i-1] == b[j-1] {
+				cost = 0
+			}
+			best := prev[j] + 1
+			if cur[j-1]+1 < best {
+				best = cur[j-1] + 1
+			}
+			if prev[j-1]+cost < best {
+				best = prev[j-1] + cost
+			}
+			cur[j] = best
+		}
+		prev, cur = cur, prev
+	}
+	return prev[len(b)]
+}
+
+func sharedUpperLetterCount(a, b string) int {
+	var ca, cb [26]int
+	for i := 0; i < len(a); i++ {
+		if isUpperASCII(a[i]) {
+			ca[a[i]-'A']++
+		}
+	}
+	for i := 0; i < len(b); i++ {
+		if isUpperASCII(b[i]) {
+			cb[b[i]-'A']++
+		}
+	}
+	shared := 0
+	for i := 0; i < 26; i++ {
+		if ca[i] < cb[i] {
+			shared += ca[i]
+		} else {
+			shared += cb[i]
+		}
+	}
+	return shared
+}
+
+// LocateNearMissAnchor rescues honest minor derivation typos (e.g. KR8496 for
+// KR96, UQ3443 for UQ77, or JLPB for LJQB) when exact LocateAnchor failed. It
+// scans uppercase alphanumeric tokens (length 4..8) strictly inside the
+// requested interior window [max(3, want-8) .. want+12] with postCount >= 50,
+// never matching literalHint.
+func LocateNearMissAnchor(text, anchor, ruleKind string, want int, literalHint string) (AnchorLocation, string) {
+	anchor = strings.ToUpper(strings.TrimSpace(anchor))
+	hint := strings.ToUpper(strings.TrimSpace(literalHint))
+	if anchor == "" || want <= 0 {
+		return AnchorLocation{MatchIndex: -1}, ""
+	}
+	minPre := want - 8
+	if minPre < 3 {
+		minPre = 3
+	}
+	maxPre := want + 12
+
+	locs := nearMissTokenRe.FindAllStringIndex(text, -1)
+	if len(locs) == 0 {
+		return AnchorLocation{MatchIndex: -1}, ""
+	}
+	best := AnchorLocation{MatchIndex: -1}
+	bestTok := ""
+	bestAdj := -1
+	bestDist := 1 << 30
+	for _, loc := range locs {
+		tok := text[loc[0]:loc[1]]
+		if !isNearMissToken(tok, anchor, ruleKind, hint) {
+			continue
+		}
+		preRaw := text[:loc[0]]
+		postRaw := text[loc[1]:]
+		tokRe := regexp.MustCompile("(?i)" + regexp.QuoteMeta(tok))
+		if tokRe.MatchString(preRaw) {
+			preRaw = tokRe.ReplaceAllString(preRaw, " X ")
+		}
+		if tokRe.MatchString(postRaw) {
+			postRaw = tokRe.ReplaceAllString(postRaw, ", ")
+		}
+		pre, adjPre := parsePreAnchorNumbers(preRaw)
+		post := ParseNumbers(postRaw)
+		if len(pre) < minPre || len(pre) > maxPre || len(post) < 50 {
+			continue
+		}
+		adjScore := 0
+		if adjPre {
+			adjScore++
+		}
+		if hasAdjacentNumberAfter(postRaw) {
+			adjScore++
+		}
+		dist := len(pre) - want
+		if dist < 0 {
+			dist = -dist
+		}
+		if best.MatchIndex < 0 || adjScore > bestAdj || (adjScore == bestAdj && dist < bestDist) {
+			bestAdj = adjScore
+			bestDist = dist
+			bestTok = tok
+			best = AnchorLocation{
+				Found:       true,
+				MatchIndex:  loc[0],
+				PreNums:     pre,
+				PostNums:    post,
+				TotalNums:   len(pre) + len(post),
+				Occurrences: len(tokRe.FindAllStringIndex(text, -1)),
+			}
+		}
+	}
+	return best, bestTok
 }
 
 // HasAnchor reports whether a dynamic anti-replay anchor token appears in text

@@ -5,8 +5,10 @@ import (
 	"github.com/kiss-kedaya/chanshui/internal/fingerprint"
 	"github.com/kiss-kedaya/chanshui/internal/gateway"
 	"github.com/kiss-kedaya/chanshui/internal/history"
+	"github.com/kiss-kedaya/chanshui/internal/identity"
 	"github.com/kiss-kedaya/chanshui/internal/integrity"
 	"github.com/kiss-kedaya/chanshui/internal/iq"
+	"github.com/kiss-kedaya/chanshui/internal/tokenizer"
 
 	"encoding/base64"
 	"encoding/json"
@@ -68,6 +70,7 @@ type Server struct {
 	tasks          map[string]*Task
 	store          *history.Store
 	bank           *fingerprint.Bank
+	tokenizerBank  *tokenizer.Bank
 	opts           Options
 	keys           *sealer
 	draining       atomic.Bool
@@ -112,6 +115,7 @@ type Verdict struct {
 	Timing           *Timing                `json:"timing,omitempty"`
 	Usage            *gateway.UsageSnapshot `json:"usage,omitempty"`
 	Protocol         string                 `json:"protocol,omitempty"`
+	AbortError       string                 `json:"abort_error,omitempty"`
 	ClientMimic      string                 `json:"client_mimic,omitempty"`
 	ClientMimicNote  string                 `json:"client_mimic_note,omitempty"`
 	Sections         []string               `json:"sections,omitempty"`
@@ -127,6 +131,8 @@ type Verdict struct {
 	DeepSeekOfficial any                    `json:"deepseek_official,omitempty"`
 	KimiKVV          any                    `json:"kimi_kvv,omitempty"`
 	GPTOfficial      any                    `json:"gpt_official,omitempty"`
+	Tokenizer        any                    `json:"tokenizer,omitempty"`
+	IdentitySignals  any                    `json:"identity_signals,omitempty"`
 	Vision           any                    `json:"vision"`
 	Pelican          any                    `json:"pelican,omitempty"`
 	Conversation     any                    `json:"conversation,omitempty"`
@@ -189,6 +195,10 @@ func New(store *history.Store, opts Options) (*Server, error) {
 	if e != nil {
 		return nil, e
 	}
+	tb, e := tokenizer.LoadBank()
+	if e != nil {
+		return nil, e
+	}
 	if opts.Workers <= 0 {
 		opts.Workers = 16
 	}
@@ -228,6 +238,7 @@ func New(store *history.Store, opts Options) (*Server, error) {
 		tasks:         map[string]*Task{},
 		store:         store,
 		bank:          b,
+		tokenizerBank: tb,
 		opts:          opts,
 		ctx:           ctx,
 		stop:          stop,
@@ -531,11 +542,16 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request) {
 		q.ClaudeDeep = false
 		q.ForceCache = false
 		t.questions = []iq.Question{}
-		fastSections := []string{"fingerprint", "injection", "tools"}
+		fastSections := []string{"fingerprint", "injection", "tools", "tokenizer"}
 		t.Probes = []Probe{
 			{ID: "fingerprint", Name: "模型指纹归因", Status: "queued"},
 			{ID: "injection", Name: "注入大小", Status: "queued"},
 			{ID: "tools", Name: "工具调用检测", Status: "queued"},
+			{ID: "tokenizer", Name: "分词器探测", Status: "queued"},
+		}
+		if identity.IsSupportedModel(q.Model) != "" {
+			fastSections = append(fastSections, "identity_signals")
+			t.Probes = append(t.Probes, Probe{ID: "identity_signals", Name: "API 物理身份", Status: "queued"})
 		}
 		if gateway.IsClaude(q.Model) {
 			fastSections = append(fastSections, "thinking")
@@ -572,7 +588,10 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		t.questions = append(iq.GenerateBattery(rng), iq.GenChart(rng))
-		t.Probes = []Probe{{ID: "fingerprint", Name: "模型指纹归因", Status: "queued"}, {ID: "injection", Name: "注入大小", Status: "queued"}, {ID: "tools", Name: "工具调用检测", Status: "queued"}, {ID: "web", Name: "联网检测", Status: "queued"}, {ID: "knowledge", Name: "知识截止日期", Status: "queued"}, {ID: "token_inflation", Name: "Token 膨胀检测", Status: "queued"}, {ID: "vision", Name: "识图能力", Status: "queued"}}
+		t.Probes = []Probe{{ID: "fingerprint", Name: "模型指纹归因", Status: "queued"}, {ID: "injection", Name: "注入大小", Status: "queued"}, {ID: "tools", Name: "工具调用检测", Status: "queued"}, {ID: "web", Name: "联网检测", Status: "queued"}, {ID: "tokenizer", Name: "分词器探测", Status: "queued"}, {ID: "knowledge", Name: "知识截止日期", Status: "queued"}, {ID: "token_inflation", Name: "Token 膨胀检测", Status: "queued"}, {ID: "vision", Name: "识图能力", Status: "queued"}}
+		if identity.IsSupportedModel(q.Model) != "" {
+			t.Probes = append(t.Probes, Probe{ID: "identity_signals", Name: "API 物理身份", Status: "queued"})
+		}
 		if q.Pelican {
 			t.Probes = append(t.Probes, Probe{ID: "pelican", Name: "鹈鹕骑车画图", Status: "queued"})
 		}
@@ -769,6 +788,7 @@ func (s *Server) retry(w http.ResponseWriter, r *http.Request) {
 	}
 	t.Status = "queued"
 	t.Warning = ""
+	// Note: keep Verdict.AbortError until run() checks whether to re-run preflight.
 	ctx, cancel := s.executionContext(q, t.ExpiresAt)
 	t.cancel = cancel
 	t.mu.Unlock()
