@@ -1,0 +1,60 @@
+name: Sync Upstream
+
+on:
+  schedule:
+    # 01:00 UTC = 09:00 Asia/Shanghai, every day.
+    - cron: "0 1 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream-main
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Merge upstream/main into main
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Fetch upstream
+        run: |
+          git remote add upstream https://github.com/kiss-kedaya/chanshui.git || true
+          git fetch upstream main --tags
+
+      - name: Skip when already up to date
+        id: check
+        run: |
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "up_to_date=true" >> "$GITHUB_OUTPUT"
+            echo "main already contains upstream/main"
+          else
+            echo "up_to_date=false" >> "$GITHUB_OUTPUT"
+            git log --oneline HEAD..upstream/main | head -20
+          fi
+
+      - name: Merge upstream/main
+        if: steps.check.outputs.up_to_date == 'false'
+        run: |
+          if ! git merge --no-edit upstream/main; then
+            git merge --abort || true
+            echo "::error::Merge conflict between upstream/main and main. Resolve it locally with the handover doc's conflict prompt, then push main."
+            exit 1
+          fi
+
+      - name: Push main
+        if: steps.check.outputs.up_to_date == 'false'
+        run: git push origin main
