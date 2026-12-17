@@ -196,6 +196,10 @@ export interface PelicanMatchBrief {
   score?: number | null;
   created_at?: string;
 }
+export interface PelicanPromptElement {
+  category: string;
+  label: string;
+}
 export interface PelicanVerdict {
   status: "ok" | "invalid_svg" | "blocked" | "error" | string;
   has_svg: boolean;
@@ -206,6 +210,7 @@ export interface PelicanVerdict {
   ms: number;
   protocol?: string;
   palette?: string[];
+  prompt_elements?: PelicanPromptElement[];
   kline_binding: PelicanKLineBinding;
   jev_flags?: PelicanJEVFlag[];
   confirmed_static_replay?: boolean;
@@ -231,6 +236,7 @@ export interface PelicanSlide {
   html_bytes: number;
   ms?: number;
   palette?: string[];
+  prompt_elements?: PelicanPromptElement[];
   kline_status?: string;
   kline_expected?: string;
   kline_binding?: PelicanKLineBinding | null;
@@ -283,6 +289,7 @@ export interface AntiCheatVerdict {
   confirmed_count: number;
   penalized_parts?: string[];
   signals: AntiCheatSignal[];
+  warnings?: AntiCheatSignal[];
   summary?: string;
 }
 export interface TokenInflationRound {
@@ -427,7 +434,9 @@ export interface GPTOfficialVerdict {
   status: "official" | "suspicious" | "unofficial" | "unknown" | string;
   channel_mode?: "official_api" | "official_codex" | "unknown" | string;
   service_tier?: string;
+  echoed_model?: string;
   softland_detected?: boolean;
+  effort_clamped?: boolean;
   hard_passed: number;
   hard_total: number;
   legacy_total_score?: number;
@@ -491,8 +500,9 @@ export interface IdentitySignalCheck {
 }
 export interface IdentitySignalsVerdict {
   family?: "claude" | "gpt" | "gemini" | string;
-  status: "consistent" | "contradiction" | "named_other" | "sanitized" | "swallowed" | "no_info" | "skipped" | string;
+  status: "consistent" | "contradiction" | "named_other" | "split" | "sanitized" | "swallowed" | "no_info" | "skipped" | string;
   named_model?: string;
+  split_models?: string[];
   strength?: string;
   candidates?: string[];
   sanitized?: boolean;
@@ -503,6 +513,34 @@ export interface IdentitySignalsVerdict {
   short_tokens?: number | null;
   checks?: IdentitySignalCheck[];
   reason?: string;
+  note?: string;
+}
+export interface StealthTurnRecord {
+  turn: number;
+  role: string;
+  status: number;
+  ms: number;
+  est_in: number;
+  billed_in: number;
+  input_tokens: number;
+  cache_read: number;
+  cache_write: number;
+  output_tokens: number;
+  has_sig?: boolean;
+  sig_len?: number;
+  msg_id_prefix?: string;
+  resp_model?: string;
+  err?: string;
+}
+export interface StealthSessionVerdict {
+  status: "normal" | "pool_hop" | "split_confirmed" | "skipped" | string;
+  reason: string;
+  protocol?: string;
+  sticky_established?: boolean;
+  negative_token_jump?: boolean;
+  sticky_sig_flip?: boolean;
+  pool_named_model?: string;
+  turns?: StealthTurnRecord[];
   note?: string;
 }
 export interface CertMeta {
@@ -562,6 +600,7 @@ export interface DetectVerdict {
   gpt_official?: GPTOfficialVerdict | null;
   tokenizer?: TokenizerVerdict | null;
   identity_signals?: IdentitySignalsVerdict | null;
+  stealth_session?: StealthSessionVerdict | null;
   knowledge?: KnowledgeVerdict | null;
   token_inflation?: TokenInflationVerdict | null;
   vision?: VisionVerdict | null;

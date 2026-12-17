@@ -118,9 +118,37 @@ func (c *Client) callCompatibleOnce(ctx context.Context, q CallRequest) (Metrics
 	m := Metrics{Status: resp.StatusCode, Protocol: protocol, Via: "direct", FirstByteMs: time.Since(start).Milliseconds()}
 	defer func() {
 		c.recordCompatibleMetrics(m)
+		if c.Telemetry != nil {
+			estIn, hasImg, hasTools, hasPriorSig := estimateCallRequestShape(q)
+			cacheWrite := m.CacheCreation5m + m.CacheCreation1h
+			ms := m.Ms
+			if ms == 0 {
+				ms = time.Since(start).Milliseconds()
+			}
+			c.recordTelemetry(ProbeCallEvent{
+				Probe:        ProbeTag(ctx),
+				Protocol:     m.Protocol,
+				MsgIDPrefix:  ClassifyMsgIDPrefix(m.ResponseID),
+				RespModel:    m.ResponseModel,
+				ErrWrapper:   ClassifyErrWrapper(m.Err),
+				Status:       m.Status,
+				BilledIn:     m.InputTokens + m.CacheRead + cacheWrite,
+				InputTokens:  m.InputTokens,
+				CacheRead:    m.CacheRead,
+				CacheWrite:   cacheWrite,
+				OutputTokens: m.OutputTokens,
+				EstIn:        estIn,
+				Ms:           ms,
+				UsagePresent: m.UsagePresent,
+				HasImage:     hasImg,
+				HasTools:     hasTools,
+				HasPriorSig:  hasPriorSig,
+			})
+		}
 	}()
 	if resp.StatusCode != 200 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		m.Ms = time.Since(start).Milliseconds()
 		if resp.StatusCode == http.StatusForbidden && strings.Contains(strings.ToLower(resp.Header.Get("content-type")), "text/html") && strings.Contains(strings.ToLower(resp.Header.Get("server")), "cloudflare") {
 			m.Err = "HTTP 403 Cloudflare WAF blocked the source address"
 			return m, nil
@@ -215,6 +243,7 @@ func compatibleUsage(u map[string]json.RawMessage, m *Metrics) {
 	}
 	nestedWrite := false
 	m.promptCacheMissTokens = 0
+	m.PromptCacheMissReported = false
 	switch {
 	case len(inputDetails["cache_write_tokens"]) > 0:
 		m.CacheCreation5m, m.CacheWriteReported = nonNegRaw(inputDetails["cache_write_tokens"])
@@ -274,6 +303,7 @@ func compatibleUsage(u map[string]json.RawMessage, m *Metrics) {
 			m.CacheCreation5m, m.CacheWriteReported = nonNegRaw(u["prompt_cache_miss_tokens"])
 			if m.CacheWriteReported {
 				m.promptCacheMissTokens = m.CacheCreation5m
+				m.PromptCacheMissReported = true
 			}
 		}
 	}
@@ -296,6 +326,7 @@ func compatibleUsage(u map[string]json.RawMessage, m *Metrics) {
 			if t30+t12 > m.CacheCreation5m+m.CacheCreation1h {
 				m.CacheCreation5m, m.CacheCreation1h = t30, t12
 				m.promptCacheMissTokens = 0
+				m.PromptCacheMissReported = false
 			}
 			m.CacheWriteReported = true
 			break
@@ -381,6 +412,8 @@ func extractReasoningText(reasoningContent string, reasoning json.RawMessage) st
 func parseCompatibleJSON(raw []byte, protocol string, m *Metrics) error {
 	extractToolEvidence(raw, protocol, m)
 	var d struct {
+		ID                string `json:"id"`
+		Model             string `json:"model"`
 		Error             json.RawMessage
 		Status            string
 		IncompleteDetails *struct {
@@ -415,6 +448,8 @@ func parseCompatibleJSON(raw []byte, protocol string, m *Metrics) error {
 	if len(d.Error) > 0 && string(d.Error) != "null" {
 		return fmt.Errorf("upstream error")
 	}
+	m.ResponseID = firstNonEmpty(d.ID, m.ResponseID)
+	m.ResponseModel = firstNonEmpty(d.Model, m.ResponseModel)
 	compatibleUsage(d.Usage, m)
 	if d.UsageMetadata != nil && d.UsageMetadata.ThoughtsTokenCount != nil {
 		m.ThinkingTokensReported = true
@@ -511,6 +546,8 @@ func parseCompatibleStream(body io.Reader, protocol string, m *Metrics) error {
 			return nil
 		}
 		var d struct {
+			ID            string `json:"id"`
+			Model         string `json:"model"`
 			Type          string
 			Delta         string
 			Response      json.RawMessage
@@ -534,6 +571,12 @@ func parseCompatibleStream(body io.Reader, protocol string, m *Metrics) error {
 		if err := json.Unmarshal([]byte(raw), &d); err != nil {
 			return fmt.Errorf("invalid SSE JSON")
 		}
+		if d.ID != "" && m.ResponseID == "" {
+			m.ResponseID = d.ID
+		}
+		if d.Model != "" && m.ResponseModel == "" {
+			m.ResponseModel = d.Model
+		}
 		if d.Type == "error" || d.Type == "response.failed" || (len(d.Error) > 0 && string(d.Error) != "null") {
 			if detail := extractStreamErrorDetail(d.Error, d.Response); detail != "" {
 				return fmt.Errorf("upstream stream error: %s", detail)
@@ -548,6 +591,17 @@ func parseCompatibleStream(body io.Reader, protocol string, m *Metrics) error {
 		}
 		if protocol == "responses" {
 			switch d.Type {
+			case "response.created", "response.in_progress":
+				if len(d.Response) > 0 && string(d.Response) != "null" {
+					var hdr struct {
+						ID    string `json:"id"`
+						Model string `json:"model"`
+					}
+					if json.Unmarshal(d.Response, &hdr) == nil {
+						m.ResponseID = firstNonEmpty(hdr.ID, m.ResponseID)
+						m.ResponseModel = firstNonEmpty(hdr.Model, m.ResponseModel)
+					}
+				}
 			case "response.output_text.delta":
 				m.Answer += d.Delta
 			case "response.refusal.delta":

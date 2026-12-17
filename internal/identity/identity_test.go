@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"reflect"
 	"testing"
 )
 
@@ -75,9 +77,9 @@ func TestClaudeSignatureHeaderDecode(t *testing.T) {
 func TestClaudeIdentityCatchesNamedSwapAndRespectsSanitizedRelay(t *testing.T) {
 	// 1. Upstream 400 names sonnet-4-6 while user claimed opus-5-5 -> named_other!
 	spoof := stubClient{msgFn: func(body map[string]any, beta string) (RawResponse, error) {
-		if mt, _ := body["max_tokens"].(int); mt == 10000000 {
+		if mt, _ := body["max_tokens"].(int); mt >= 2000000 {
 			return RawResponse{Status: 400, Body: mustJSON(t, map[string]any{
-				"error": map[string]any{"message": "max_tokens: 10000000 > 128000, which is the maximum allowed number of output tokens for claude-sonnet-4-6"},
+				"error": map[string]any{"message": fmt.Sprintf("max_tokens: %d > 128000, which is the maximum allowed number of output tokens for claude-sonnet-4-6", mt)},
 			})}, nil
 		}
 		if _, ok := body["thinking"]; ok {
@@ -123,9 +125,9 @@ func TestClaudeIdentityCatchesNamedSwapAndRespectsSanitizedRelay(t *testing.T) {
 	// 4. Genuine opus-5.5 behind a relay that scrubs model names from 400s:
 	// generic between_tools + generic_v1 forced_tool + accepted temperature + unnamed 128000 cap -> consistent (never falsely accused as fable-5.1 or 4.x cap!).
 	scrubbedOpus55 := stubClient{msgFn: func(body map[string]any, beta string) (RawResponse, error) {
-		if mt, _ := body["max_tokens"].(int); mt == 10000000 {
+		if mt, _ := body["max_tokens"].(int); mt >= 2000000 {
 			return RawResponse{Status: 400, Body: mustJSON(t, map[string]any{
-				"error": map[string]any{"message": "max_tokens: 10000000 > 128000, which is the maximum allowed number of output tokens"},
+				"error": map[string]any{"message": fmt.Sprintf("max_tokens: %d > 128000, which is the maximum allowed number of output tokens", mt)},
 			})}, nil
 		}
 		if _, ok := body["thinking"]; ok {
@@ -152,9 +154,9 @@ func TestClaudeIdentityCatchesNamedSwapAndRespectsSanitizedRelay(t *testing.T) {
 
 	// 5. Claimed opus-5.5 returning unnamed 64000 cap (4.5/haiku tier) must still trigger contradiction!
 	downgradedCap := stubClient{msgFn: func(body map[string]any, beta string) (RawResponse, error) {
-		if mt, _ := body["max_tokens"].(int); mt == 10000000 {
+		if mt, _ := body["max_tokens"].(int); mt >= 2000000 {
 			return RawResponse{Status: 400, Body: mustJSON(t, map[string]any{
-				"error": map[string]any{"message": "max_tokens: 10000000 > 64000, which is the maximum allowed number of output tokens"},
+				"error": map[string]any{"message": fmt.Sprintf("max_tokens: %d > 64000, which is the maximum allowed number of output tokens", mt)},
 			})}, nil
 		}
 		return RawResponse{Status: 200, Body: []byte(`{"id":"m5"}`)}, nil
@@ -166,9 +168,9 @@ func TestClaudeIdentityCatchesNamedSwapAndRespectsSanitizedRelay(t *testing.T) {
 
 	// 6. Genuine haiku-5.5 rejecting between_tools + returning unnamed 64000 cap -> consistent!
 	haiku55Cap := stubClient{msgFn: func(body map[string]any, beta string) (RawResponse, error) {
-		if mt, _ := body["max_tokens"].(int); mt == 10000000 {
+		if mt, _ := body["max_tokens"].(int); mt >= 2000000 {
 			return RawResponse{Status: 400, Body: mustJSON(t, map[string]any{
-				"error": map[string]any{"message": "max_tokens: 10000000 > 64000, which is the maximum allowed number of output tokens"},
+				"error": map[string]any{"message": fmt.Sprintf("max_tokens: %d > 64000, which is the maximum allowed number of output tokens", mt)},
 			})}, nil
 		}
 		if _, ok := body["thinking"]; ok {
@@ -214,17 +216,61 @@ func TestClaudeIdentityCatchesNamedSwapAndRespectsSanitizedRelay(t *testing.T) {
 		}
 	}
 
-	// 8. Older model claiming fable-5.1 must still fail api_behavior when upstream rejects temperature
-	// (older models accept temperature=0.5, so rejecting it excludes fable-5.1 from candidates).
-	v8 := Run(context.Background(), scrubbedOpus55TempRej, "claude-fable-5-1", Options{Protocol: "messages"})
-	var beh8 *Check
-	for i := range v8.Checks {
-		if v8.Checks[i].Name == "api_behavior" {
-			beh8 = &v8.Checks[i]
+	// 8. Claude 4.7..5.1 officially deprecate temperature=0.5 (HTTP 400) on 1P:
+	// - opus-4-7, opus-4-8, opus-5, sonnet-5, fable-5 (generic between_tools + accepted forced_tool + 400 temperature)
+	//   must pass api_behavior and stay consistent (never misclassified as uniquely claude-haiku-5.5).
+	// - fable-5-1 (generic between_tools + generic_v1 forced_tool + 400 temperature) must pass api_behavior
+	//   and include fable-5.1 in candidates (never excluded as fable-5.2/opus-5.5 only).
+	// - Older 4.5 / 4.6 models still accept temperature=0.5, so rejecting temperature must fail api_behavior.
+	depTemp1P := stubClient{msgFn: func(body map[string]any, beta string) (RawResponse, error) {
+		if mt, _ := body["max_tokens"].(int); mt >= 2000000 {
+			return RawResponse{Status: 400, Body: mustJSON(t, map[string]any{
+				"error": map[string]any{"message": fmt.Sprintf("max_tokens: %d > 128000, which is the maximum allowed number of output tokens", mt)},
+			})}, nil
+		}
+		if _, ok := body["thinking"]; ok {
+			return RawResponse{Status: 400, Body: mustJSON(t, map[string]any{
+				"error": map[string]any{"message": "thinking.type: Input does not match any of the expected tags"},
+			})}, nil
+		}
+		if _, ok := body["temperature"]; ok {
+			return RawResponse{Status: 400, Body: mustJSON(t, map[string]any{
+				"error": map[string]any{"message": "`temperature` is deprecated for this model."},
+			})}, nil
+		}
+		return RawResponse{Status: 200, Body: []byte(`{"id":"m8"}`)}, nil
+	}}
+	for _, mdl := range []string{"claude-opus-4-7", "claude-opus-4-8", "claude-opus-5", "claude-sonnet-5", "claude-fable-5"} {
+		vm := Run(context.Background(), depTemp1P, mdl, Options{Protocol: "messages"})
+		if vm.Status != "consistent" {
+			t.Fatalf("expected consistent for 1P deprecated-temp %s, got %+v", mdl, vm)
+		}
+		for _, ch := range vm.Checks {
+			if ch.Name == "api_behavior" && (!ch.Pass || ch.Skipped) {
+				t.Fatalf("expected api_behavior pass for 1P %s, got %+v", mdl, ch)
+			}
 		}
 	}
-	if beh8 == nil || beh8.Pass || beh8.Skipped {
-		t.Fatalf("expected api_behavior failure when claimed fable-5.1 rejects temperature, got %+v (verdict=%+v)", beh8, v8)
+	vFable51 := Run(context.Background(), scrubbedOpus55TempRej, "claude-fable-5-1", Options{Protocol: "messages"})
+	if vFable51.Status != "consistent" {
+		t.Fatalf("expected consistent for 1P deprecated-temp claude-fable-5-1, got %+v", vFable51)
+	}
+	for _, ch := range vFable51.Checks {
+		if ch.Name == "api_behavior" && (!ch.Pass || ch.Skipped) {
+			t.Fatalf("expected api_behavior pass for 1P claude-fable-5-1, got %+v", ch)
+		}
+	}
+	for _, oldMdl := range []string{"claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"} {
+		vo := Run(context.Background(), depTemp1P, oldMdl, Options{Protocol: "messages"})
+		var beh *Check
+		for i := range vo.Checks {
+			if vo.Checks[i].Name == "api_behavior" {
+				beh = &vo.Checks[i]
+			}
+		}
+		if beh == nil || beh.Pass || beh.Skipped {
+			t.Fatalf("expected api_behavior failure when older %s rejects temperature, got %+v (verdict=%+v)", oldMdl, beh, vo)
+		}
 	}
 
 	// 9. Bedrock/compat fable-5.2 scrubbing 400s and stripping temperature (HTTP 200) + 128000 cap
@@ -240,13 +286,23 @@ func TestClaudeIdentityCatchesNamedSwapAndRespectsSanitizedRelay(t *testing.T) {
 	}
 }
 
+func isValidOpenAIEffort(eff string) bool {
+	switch eff {
+	case "none", "minimal", "low", "medium", "high", "max", "xhigh":
+		return true
+	default:
+		return false
+	}
+}
+
 func TestOpenAIIdentityCatchesNamedSwapAndSwallowedEffort(t *testing.T) {
 	// 1. Upstream 400 names gpt-5.4-2026-03-05 while user claimed gpt-6.2-sol -> named_other!
 	spoof := stubClient{chatFn: func(path string, body map[string]any) (RawResponse, error) {
 		eff, _ := body["reasoning_effort"].(string)
+		if !isValidOpenAIEffort(eff) {
+			return RawResponse{Status: 400, Body: mustJSON(t, map[string]any{"error": map[string]any{"message": fmt.Sprintf("Invalid value: '%s'. Expected one of...", eff)}})}, nil
+		}
 		switch eff {
-		case "ultra":
-			return RawResponse{Status: 400, Body: mustJSON(t, map[string]any{"error": map[string]any{"message": "Invalid value: 'ultra'. Expected one of..."}})}, nil
 		case "max":
 			return RawResponse{Status: 400, Body: mustJSON(t, map[string]any{"error": map[string]any{"message": "Unsupported value: 'max' is not supported with the 'gpt-5.4-2026-03-05' model."}})}, nil
 		default:
@@ -270,9 +326,10 @@ func TestOpenAIIdentityCatchesNamedSwapAndSwallowedEffort(t *testing.T) {
 	// 3. Honest gpt-6.2-sol (rejects none, accepts max with pos reasoning, medium/high/primeLow zero) -> consistent!
 	honest := stubClient{chatFn: func(path string, body map[string]any) (RawResponse, error) {
 		eff, _ := body["reasoning_effort"].(string)
-		switch eff {
-		case "ultra":
+		if !isValidOpenAIEffort(eff) {
 			return RawResponse{Status: 400, Body: []byte(`{"error":{"message":"Invalid option"}}`)}, nil
+		}
+		switch eff {
 		case "none":
 			return RawResponse{Status: 400, Body: []byte(`{"error":{"message":"Reasoning is mandatory for this endpoint"}}`)}, nil
 		case "max":
@@ -288,9 +345,9 @@ func TestOpenAIIdentityCatchesNamedSwapAndSwallowedEffort(t *testing.T) {
 }
 
 func TestGeminiIdentityCatchesG3Downgrade(t *testing.T) {
-	// 1. Claimed gemini-4-neon returning 8 prompt tokens + rejecting max_tokens=65537 with cap error -> contradiction!
+	// 1. Claimed gemini-4-neon returning 8 prompt tokens + rejecting oversized max_tokens with cap error -> contradiction!
 	fakeG4 := stubClient{chatFn: func(path string, body map[string]any) (RawResponse, error) {
-		if mt, _ := body["max_tokens"].(int); mt == 65537 {
+		if mt, _ := body["max_tokens"].(int); mt > 65536 {
 			return RawResponse{Status: 400, Body: []byte(`{"error":{"message":"max_tokens exceeds 65536"}}`)}, nil
 		}
 		return RawResponse{Status: 200, Body: mustJSON(t, map[string]any{"usage": map[string]any{"prompt_tokens": 8, "completion_tokens": 1}})}, nil
@@ -300,7 +357,7 @@ func TestGeminiIdentityCatchesG3Downgrade(t *testing.T) {
 		t.Fatalf("expected contradiction on g3-sized gemini-4-neon, got %+v", v)
 	}
 
-	// 2. Genuine gemini-4-neon (40 prompt tokens + accepts 65537) -> consistent!
+	// 2. Genuine gemini-4-neon (40 prompt tokens + accepts >65536) -> consistent!
 	realG4 := stubClient{chatFn: func(path string, body map[string]any) (RawResponse, error) {
 		return RawResponse{Status: 200, Body: mustJSON(t, map[string]any{"usage": map[string]any{"prompt_tokens": 40, "completion_tokens": 1}})}, nil
 	}}
@@ -310,7 +367,7 @@ func TestGeminiIdentityCatchesG3Downgrade(t *testing.T) {
 	}
 
 	// 3. Genuine gemini-4-neon behind reverse-proxy/compat relay (no 34-tok wrapper -> short_tokens=12)
-	// accepting max_tokens=65537 -> consistent with soft short_tokens check (never false Gemini 3.x accusation!).
+	// accepting >65536 -> consistent with soft short_tokens check (never false Gemini 3.x accusation!).
 	compatG4 := stubClient{chatFn: func(path string, body map[string]any) (RawResponse, error) {
 		return RawResponse{Status: 200, Body: mustJSON(t, map[string]any{"usage": map[string]any{"prompt_tokens": 12, "completion_tokens": 1}})}, nil
 	}}
@@ -324,7 +381,7 @@ func TestGeminiIdentityCatchesG3Downgrade(t *testing.T) {
 
 	// 4. Reverse-proxy gemini-4-neon where short_tokens=12 and output_cap times out/502s -> no_info (never contradiction!).
 	noCapG4 := stubClient{chatFn: func(path string, body map[string]any) (RawResponse, error) {
-		if mt, _ := body["max_tokens"].(int); mt == 65537 {
+		if mt, _ := body["max_tokens"].(int); mt > 65536 {
 			return RawResponse{Status: 504}, nil
 		}
 		return RawResponse{Status: 200, Body: mustJSON(t, map[string]any{"usage": map[string]any{"prompt_tokens": 12, "completion_tokens": 1}})}, nil
@@ -334,9 +391,9 @@ func TestGeminiIdentityCatchesG3Downgrade(t *testing.T) {
 		t.Fatalf("expected no_info when only soft short_tokens<=12 is observed, got %+v", vn)
 	}
 
-	// 5. Unrelated HTTP 400 (e.g. stream=false unsupported) on max_tokens=65537 -> skipped, not contradiction!
+	// 5. Unrelated HTTP 400 (e.g. stream=false unsupported) on oversized max_tokens -> skipped, not contradiction!
 	unrelated400 := stubClient{chatFn: func(path string, body map[string]any) (RawResponse, error) {
-		if mt, _ := body["max_tokens"].(int); mt == 65537 {
+		if mt, _ := body["max_tokens"].(int); mt > 65536 {
 			return RawResponse{Status: 400, Body: []byte(`{"error":{"message":"stream=false is not supported on this endpoint"}}`)}, nil
 		}
 		return RawResponse{Status: 200, Body: mustJSON(t, map[string]any{"usage": map[string]any{"prompt_tokens": 12, "completion_tokens": 1}})}, nil
@@ -344,5 +401,72 @@ func TestGeminiIdentityCatchesG3Downgrade(t *testing.T) {
 	vu := Run(context.Background(), unrelated400, "gemini-4-neon", Options{})
 	if vu.Status != "no_info" || !vu.Checks[1].Skipped {
 		t.Fatalf("expected skipped output_cap and no_info on unrelated 400, got %+v", vu)
+	}
+}
+
+func TestClaudeIdentitySplitModelsAndDateNormalization(t *testing.T) {
+	// 1. Conflicting behavior 400 errors (between_tools names opus-5-5, forced_tool names sonnet-4-6) -> split!
+	splitBehavior := stubClient{msgFn: func(body map[string]any, beta string) (RawResponse, error) {
+		if _, ok := body["thinking"]; ok {
+			return RawResponse{Status: 400, Body: mustJSON(t, map[string]any{
+				"error": map[string]any{"message": "'claude-opus-5-5' does not support between_tools"},
+			})}, nil
+		}
+		if _, ok := body["tool_choice"]; ok {
+			return RawResponse{Status: 400, Body: mustJSON(t, map[string]any{
+				"error": map[string]any{"message": "'claude-sonnet-4-6' does not support forced tool_choice"},
+			})}, nil
+		}
+		return RawResponse{Status: 200, Body: []byte(`{"id":"m1"}`)}, nil
+	}}
+	vSplit := Run(context.Background(), splitBehavior, "claude-opus-5-5", Options{Protocol: "messages"})
+	wantSplit := []string{"anthropic/claude-opus-5.5", "anthropic/claude-sonnet-4.6"}
+	if vSplit.Status != "split" || vSplit.Strength != "named" || !reflect.DeepEqual(vSplit.SplitModels, wantSplit) || !reflect.DeepEqual(vSplit.Candidates, wantSplit) {
+		t.Fatalf("expected split %v, got %+v", wantSplit, vSplit)
+	}
+
+	// 2. Conflict between behavior 400, output_cap 400, and thinking signature -> split with all 3 sorted!
+	splitMulti := stubClient{msgFn: func(body map[string]any, beta string) (RawResponse, error) {
+		if mt, _ := body["max_tokens"].(int); mt >= 2000000 {
+			return RawResponse{Status: 400, Body: mustJSON(t, map[string]any{
+				"error": map[string]any{"message": fmt.Sprintf("max_tokens: %d > 64000, which is the maximum allowed number of output tokens for claude-haiku-4-5-20251001", mt)},
+			})}, nil
+		}
+		if _, ok := body["thinking"]; ok {
+			return RawResponse{Status: 400, Body: mustJSON(t, map[string]any{
+				"error": map[string]any{"message": "'claude-opus-5-5' does not support between_tools"},
+			})}, nil
+		}
+		return RawResponse{Status: 200, Body: []byte(`{"id":"m2"}`)}, nil
+	}}
+	vMulti := Run(context.Background(), splitMulti, "claude-opus-5-5", Options{
+		Protocol:     "messages",
+		ThinkingSigs: []string{buildSyntheticSig("claude-sonnet-4-6-20260205")},
+	})
+	wantMulti := []string{"anthropic/claude-haiku-4.5", "anthropic/claude-opus-5.5", "anthropic/claude-sonnet-4.6"}
+	if vMulti.Status != "split" || !reflect.DeepEqual(vMulti.SplitModels, wantMulti) {
+		t.Fatalf("expected 3-way split %v, got %+v", wantMulti, vMulti)
+	}
+
+	// 3. Negative: same model with different YYYYMMDD date suffixes normalizes to one canonical model -> consistent!
+	sameModelDiffDate := stubClient{msgFn: func(body map[string]any, beta string) (RawResponse, error) {
+		if mt, _ := body["max_tokens"].(int); mt >= 2000000 {
+			return RawResponse{Status: 400, Body: mustJSON(t, map[string]any{
+				"error": map[string]any{"message": fmt.Sprintf("max_tokens: %d > 128000, which is the maximum allowed number of output tokens for claude-opus-4-6-20260205", mt)},
+			})}, nil
+		}
+		if _, ok := body["thinking"]; ok {
+			return RawResponse{Status: 400, Body: mustJSON(t, map[string]any{
+				"error": map[string]any{"message": "'claude-opus-4-6-20260115' does not support between_tools"},
+			})}, nil
+		}
+		return RawResponse{Status: 200, Body: []byte(`{"id":"m3"}`)}, nil
+	}}
+	vSame := Run(context.Background(), sameModelDiffDate, "claude-opus-4-6", Options{
+		Protocol:     "messages",
+		ThinkingSigs: []string{buildSyntheticSig("claude-opus-4-6-20260101")},
+	})
+	if vSame.Status != "consistent" || len(vSame.SplitModels) != 0 || vSame.NamedModel != "anthropic/claude-opus-4.6" {
+		t.Fatalf("same model with different date suffixes must not split: %+v", vSame)
 	}
 }
