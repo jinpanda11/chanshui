@@ -2,6 +2,8 @@ package api
 
 import (
 	"context"
+	cryptorand "crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	mathrand "math/rand"
@@ -51,23 +53,24 @@ type pelicanMatchBrief struct {
 }
 
 type pelicanSummary struct {
-	Status                string               `json:"status"` // "ok" | "invalid_svg" | "blocked" | "error"
-	HasSVG                bool                 `json:"has_svg"`
-	HasAnimation          bool                 `json:"has_animation"`
-	ElementCount          int                  `json:"element_count"`
-	HTMLBytes             int                  `json:"html_bytes"`
-	ViewBox               string               `json:"viewbox,omitempty"`
-	Ms                    int64                `json:"ms"`
-	Protocol              string               `json:"protocol,omitempty"`
-	Palette               []string             `json:"palette,omitempty"`
-	KLineBinding          pelican.KLineBinding `json:"kline_binding"`
-	JEVFlags              []pelican.JEVFlag    `json:"jev_flags,omitempty"`
-	ConfirmedStaticReplay bool                 `json:"confirmed_static_replay,omitempty"`
-	BestMatch             *pelicanMatchBrief   `json:"best_match,omitempty"`
-	SameModelCount        int                  `json:"same_model_count"`
-	ExternalStripped      bool                 `json:"external_stripped,omitempty"`
-	StopReason            string               `json:"stop_reason,omitempty"`
-	Truncated             bool                 `json:"truncated,omitempty"`
+	Status                string                 `json:"status"` // "ok" | "invalid_svg" | "blocked" | "error"
+	HasSVG                bool                   `json:"has_svg"`
+	HasAnimation          bool                   `json:"has_animation"`
+	ElementCount          int                    `json:"element_count"`
+	HTMLBytes             int                    `json:"html_bytes"`
+	ViewBox               string                 `json:"viewbox,omitempty"`
+	Ms                    int64                  `json:"ms"`
+	Protocol              string                 `json:"protocol,omitempty"`
+	Palette               []string               `json:"palette,omitempty"`
+	PromptElements        []pelican.SceneElement `json:"prompt_elements,omitempty"`
+	KLineBinding          pelican.KLineBinding   `json:"kline_binding"`
+	JEVFlags              []pelican.JEVFlag      `json:"jev_flags,omitempty"`
+	ConfirmedStaticReplay bool                   `json:"confirmed_static_replay,omitempty"`
+	BestMatch             *pelicanMatchBrief     `json:"best_match,omitempty"`
+	SameModelCount        int                    `json:"same_model_count"`
+	ExternalStripped      bool                   `json:"external_stripped,omitempty"`
+	StopReason            string                 `json:"stop_reason,omitempty"`
+	Truncated             bool                   `json:"truncated,omitempty"`
 	// Raw upstream usage, persisted so zero_token_output can be re-verified offline.
 	InputTokens    int    `json:"input_tokens,omitempty"`
 	OutputTokens   int    `json:"output_tokens,omitempty"`
@@ -78,8 +81,16 @@ type pelicanSummary struct {
 }
 
 func pelicanMaxTokens(model, protocol string) int {
-	switch integrity.ModelFamily(model) {
-	// Claude thinking budgets exhausted 12288 tokens mid-drawing (12-15 forensics);
+	fam := integrity.ModelFamily(model)
+	// Flagship Claude 5+ (opus/sonnet/haiku/fable 5.x+) combines adaptive thinking
+	// with rich 5-element animated SVG HTML and frequently hit 32768 mid-drawing
+	// in production; Anthropic 1P supports >=64k output tokens, and capped proxies
+	// step down 64000 -> 32768 -> 12288 in runPelicanProbe.
+	if fam == "claude" && integrity.RequiresVisionAccuracy(model) {
+		return 64000
+	}
+	switch fam {
+	// Older Claude and other reasoning/chat families stay at 32768;
 	// upstreams that cap lower get the 400 -> 12288 fallback in runPelicanProbe.
 	case "claude", "deepseek", "glm", "kimi", "minimax", "qwen", "gemini", "grok", "seed", "step", "mimo", "hunyuan":
 		return 32768
@@ -91,25 +102,26 @@ func pelicanMaxTokens(model, protocol string) int {
 }
 
 type pelicanSlidePayload struct {
-	ReportID           string                `json:"report_id"`
-	Model              string                `json:"model"`
-	CreatedAt          string                `json:"created_at"`
-	Score              *int                  `json:"score,omitempty"`
-	Similarity         *float64              `json:"similarity,omitempty"`
-	SkeletonSimilarity *float64              `json:"skeleton_similarity,omitempty"`
-	SameModel          bool                  `json:"same_model"`
-	HasSVG             bool                  `json:"has_svg"`
-	HasAnimation       bool                  `json:"has_animation"`
-	Truncated          bool                  `json:"truncated,omitempty"`
-	ElementCount       int                   `json:"element_count"`
-	HTMLBytes          int                   `json:"html_bytes"`
-	Ms                 int64                 `json:"ms,omitempty"`
-	Palette            []string              `json:"palette,omitempty"`
-	KLineStatus        string                `json:"kline_status,omitempty"`
-	KLineExpected      string                `json:"kline_expected,omitempty"`
-	KLineBinding       *pelican.KLineBinding `json:"kline_binding,omitempty"`
-	JEVFlags           []pelican.JEVFlag     `json:"jev_flags,omitempty"`
-	HTML               string                `json:"html"`
+	ReportID           string                 `json:"report_id"`
+	Model              string                 `json:"model"`
+	CreatedAt          string                 `json:"created_at"`
+	Score              *int                   `json:"score,omitempty"`
+	Similarity         *float64               `json:"similarity,omitempty"`
+	SkeletonSimilarity *float64               `json:"skeleton_similarity,omitempty"`
+	SameModel          bool                   `json:"same_model"`
+	HasSVG             bool                   `json:"has_svg"`
+	HasAnimation       bool                   `json:"has_animation"`
+	Truncated          bool                   `json:"truncated,omitempty"`
+	ElementCount       int                    `json:"element_count"`
+	HTMLBytes          int                    `json:"html_bytes"`
+	Ms                 int64                  `json:"ms,omitempty"`
+	Palette            []string               `json:"palette,omitempty"`
+	PromptElements     []pelican.SceneElement `json:"prompt_elements,omitempty"`
+	KLineStatus        string                 `json:"kline_status,omitempty"`
+	KLineExpected      string                 `json:"kline_expected,omitempty"`
+	KLineBinding       *pelican.KLineBinding  `json:"kline_binding,omitempty"`
+	JEVFlags           []pelican.JEVFlag      `json:"jev_flags,omitempty"`
+	HTML               string                 `json:"html"`
 }
 
 type pelicanGalleryResponse struct {
@@ -127,6 +139,14 @@ type pelicanVisionSeed struct {
 	OK     bool
 }
 
+func newPelicanRand() *mathrand.Rand {
+	var b [8]byte
+	if _, err := cryptorand.Read(b[:]); err == nil {
+		return mathrand.New(mathrand.NewSource(int64(binary.LittleEndian.Uint64(b[:]))))
+	}
+	return mathrand.New(mathrand.NewSource(time.Now().UnixNano()))
+}
+
 func (s *Server) runPelicanProbe(
 	ctx context.Context,
 	g gateway.Client,
@@ -135,7 +155,7 @@ func (s *Server) runPelicanProbe(
 	taskExpiresAt int64,
 	seed *pelicanVisionSeed,
 ) (any, error) {
-	rng := mathrand.New(mathrand.NewSource(time.Now().UnixNano()))
+	rng := newPelicanRand()
 
 	bindKLine := seed != nil && seed.OK &&
 		seed.Result.Error == "" && !seed.Result.Skipped &&
@@ -157,14 +177,18 @@ func (s *Server) runPelicanProbe(
 		}
 	}
 
-	prompt, dynamicCode := pelican.BuildPrompt(pelican.PromptOptions{
+	prompt, dynamicCode, promptElements := pelican.BuildPromptWithSpec(pelican.PromptOptions{
 		BindKLine: bindKLine,
 		Rand:      rng,
 	})
 
 	maxTokens := pelicanMaxTokens(q.Model, g.ProtocolFor(q.Model))
 	callPelican := func(p string, h []gateway.ConversationMessage, mt int) (gateway.Metrics, error) {
-		return g.CallMessages(ctx, gateway.CallRequest{
+		probeTag := "pelican"
+		if !bindKLine {
+			probeTag = "pelican:dynamic_code"
+		}
+		return g.CallMessages(gateway.WithProbeTag(ctx, probeTag), gateway.CallRequest{
 			Model:                 q.Model,
 			Prompt:                p,
 			History:               h,
@@ -187,23 +211,27 @@ func (s *Server) runPelicanProbe(
 			bindKLine = false
 			expectedSum = ""
 			visionAnsSum = ""
-			prompt, dynamicCode = pelican.BuildPrompt(pelican.PromptOptions{BindKLine: false, Rand: rng})
+			prompt, dynamicCode, promptElements = pelican.BuildPromptWithSpec(pelican.PromptOptions{BindKLine: false, Rand: rng})
 			hist = nil
 			m, err = callPelican(prompt, nil, maxTokens)
 		}
 	}
-	// Fallback gracefully to 12288 if a proxy caps max_tokens below our higher
-	// reasoning/chat budget.
-	if maxTokens > 12288 && (m.Status == 400 || m.Status == 422) {
+	// Fallback gracefully step-by-step (64000 -> 32768 -> 12288) if a proxy caps
+	// max_tokens below our higher reasoning/chat budget.
+	for _, fallbackTokens := range []int{32768, 12288} {
+		if maxTokens <= fallbackTokens || (m.Status != 400 && m.Status != 422) {
+			continue
+		}
 		errMsg := m.Err
 		if errMsg == "" && err != nil {
 			errMsg = err.Error()
 		}
 		lowerErr := strings.ToLower(errMsg)
-		if strings.Contains(lowerErr, "max_tokens") || strings.Contains(lowerErr, "max_output_tokens") || strings.Contains(lowerErr, "max_completion_tokens") {
-			maxTokens = 12288
-			m, err = callPelican(prompt, hist, maxTokens)
+		if !strings.Contains(lowerErr, "max_tokens") && !strings.Contains(lowerErr, "max_output_tokens") && !strings.Contains(lowerErr, "max_completion_tokens") {
+			break
 		}
+		maxTokens = fallbackTokens
+		m, err = callPelican(prompt, hist, maxTokens)
 	}
 	if err != nil {
 		return pelicanSummary{Status: "error", Error: err.Error()}, err
@@ -312,6 +340,7 @@ func (s *Server) runPelicanProbe(
 		Ms:                    m.Ms,
 		Protocol:              m.Protocol,
 		Palette:               feats.Palette,
+		PromptElements:        promptElements,
 		KLineBinding:          binding,
 		JEVFlags:              jevFlags,
 		ConfirmedStaticReplay: confirmedReplay,
@@ -537,6 +566,7 @@ func (s *Server) pelicanGallery(w http.ResponseWriter, r *http.Request) {
 	}
 	if mineSummary != nil {
 		mineSlide.Ms = mineSummary.Ms
+		mineSlide.PromptElements = mineSummary.PromptElements
 		kb := mineSummary.KLineBinding
 		mineSlide.KLineBinding = &kb
 		mineSlide.JEVFlags = mineSummary.JEVFlags

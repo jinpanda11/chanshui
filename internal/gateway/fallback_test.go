@@ -656,4 +656,185 @@ func TestResponsesStreamRecoveryAndChatToolsReset(t *testing.T) {
 			t.Fatalf("expected invalid_prompt detail, got err=%v", err)
 		}
 	})
+
+	t.Run("responses_web_search_action_and_sse_events_preserve_urls_without_dup_tools", func(t *testing.T) {
+		var m Metrics
+		sse := strings.Join([]string{
+			`data: {"type":"response.output_item.done","item":{"type":"web_search_call","status":"completed","action":{"type":"open_page","url":"https://github.com/golang/go/releases"}}}`,
+			`data: {"type":"response.output_item.done","item":{"type":"web_search_call","status":"completed","action":{"type":"search","queries":["go release"],"sources":[{"type":"url","url":"https://go.dev/doc/devel/release"}]}}}`,
+			`data: {"type":"response.output_item.done","item":{"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{\"x\":1}"}}`,
+			`data: {"type":"response.output_text.annotation.added","annotation":{"type":"url_citation","url":"https://pkg.go.dev"}}`,
+			`data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"web_search_call","status":"completed"},{"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{\"x\":1}"},{"type":"message","content":[{"type":"output_text","text":"Go latest release"}]}],"usage":{"input_tokens":10,"output_tokens":5}}}`,
+		}, "\n\n") + "\n\n"
+		if err := parseCompatibleStream(bytes.NewBufferString(sse), "responses", &m); err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !m.WebSearchCompleted {
+			t.Fatal("expected WebSearchCompleted=true")
+		}
+		if len(m.SearchURLs) != 3 {
+			t.Fatalf("SearchURLs = %v, want 3 deduplicated structured URLs", m.SearchURLs)
+		}
+		if len(m.ToolCalls) != 1 {
+			t.Fatalf("ToolCalls = %+v, want exactly 1 (must not duplicate from output_item.done)", m.ToolCalls)
+		}
+
+		// Negative: in_progress web_search_call must not be treated as completed or trusted for URLs.
+		var inProg Metrics
+		inProgSSE := `data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"web_search_call","status":"in_progress","action":{"type":"open_page","url":"https://example.com"}}],"usage":{"input_tokens":10,"output_tokens":5}}}` + "\n\n"
+		if err := parseCompatibleStream(bytes.NewBufferString(inProgSSE), "responses", &inProg); err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if inProg.WebSearchCompleted || len(inProg.SearchURLs) != 0 {
+			t.Fatalf("in_progress web_search_call should not pass: completed=%v urls=%v", inProg.WebSearchCompleted, inProg.SearchURLs)
+		}
+	})
+}
+
+func TestAdaptationExecutesAfterTransientRetriesExhausted(t *testing.T) {
+	calls := 0
+	var sawForced []bool
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		_, forced := body["tool_choice"]
+		sawForced = append(sawForced, forced)
+		w.Header().Set("Content-Type", "application/json")
+		if calls <= 3 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"type":"overloaded_error","message":"No available accounts"}}`))
+			return
+		}
+		if forced {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"type":"invalid_request_error","message":"claude-opus-5-5 does not support forced tool_choice; use auto or none"}}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"content":     []any{map[string]any{"type": "tool_use", "id": "toolu_ok", "name": "audit_echo", "input": map[string]any{"nonce": "n", "sum": 42}}},
+			"stop_reason": "tool_use",
+			"usage":       map[string]int{"input_tokens": 10, "output_tokens": 5},
+		})
+	}))
+	defer s.Close()
+
+	c := Client{BaseURL: s.URL, Mode: "anthropic", RetryDelay: time.Millisecond}
+	m, err := c.CallMessages(context.Background(), CallRequest{
+		Model:     "claude-opus-5.5",
+		Tools:     []ToolDefinition{{Name: "audit_echo", Parameters: map[string]any{"type": "object"}}},
+		ForceTool: "audit_echo",
+	})
+	if err != nil || m.Err != "" || len(m.ToolCalls) != 1 || calls != 5 || m.Attempts != 5 {
+		t.Fatalf("expected adapted request to run after 3 transient 503s: m=%+v err=%v calls=%d sawForced=%v", m, err, calls, sawForced)
+	}
+	if sawForced[4] {
+		t.Fatalf("attempt 5 must omit tool_choice after adaptation: sawForced=%v", sawForced)
+	}
+}
+
+func TestAdaptationAfterTransientRetriesStopsOnFurther503AndRespectsNoRetry(t *testing.T) {
+	t.Run("bounded_when_adapted_attempt_also_503", func(t *testing.T) {
+		calls := 0
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			_, forced := body["tool_choice"]
+			w.Header().Set("Content-Type", "application/json")
+			if calls == 4 && forced {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"type":"invalid_request_error","message":"claude-opus-5-5 does not support forced tool_choice"}}`))
+				return
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"type":"overloaded_error","message":"busy"}}`))
+		}))
+		defer s.Close()
+
+		c := Client{BaseURL: s.URL, Mode: "anthropic", RetryDelay: time.Millisecond}
+		m, err := c.CallMessages(context.Background(), CallRequest{
+			Model:     "claude-opus-5.5",
+			Tools:     []ToolDefinition{{Name: "audit_echo", Parameters: map[string]any{"type": "object"}}},
+			ForceTool: "audit_echo",
+		})
+		if err != nil || m.Err == "" || calls != 5 || m.Attempts != 5 {
+			t.Fatalf("expected single bounded adapted attempt after exhausted 503s: calls=%d m=%+v err=%v", calls, m, err)
+		}
+	})
+
+	t.Run("no_retry_never_adapts", func(t *testing.T) {
+		calls := 0
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"type":"invalid_request_error","message":"claude-opus-5-5 does not support forced tool_choice"}}`))
+		}))
+		defer s.Close()
+
+		c := Client{BaseURL: s.URL, Mode: "anthropic", NoRetry: true, RetryDelay: time.Millisecond}
+		m, err := c.CallMessages(context.Background(), CallRequest{
+			Model:     "claude-opus-5.5",
+			Tools:     []ToolDefinition{{Name: "audit_echo", Parameters: map[string]any{"type": "object"}}},
+			ForceTool: "audit_echo",
+		})
+		if err != nil || m.Err == "" || calls != 1 || m.Attempts != 1 {
+			t.Fatalf("NoRetry must stop after 1 call: calls=%d m=%+v err=%v", calls, m, err)
+		}
+	})
+}
+
+func TestClaudeRejectsForcedToolMatrix(t *testing.T) {
+	yes := []string{
+		"claude-opus-5-5",
+		"claude-opus-5.5",
+		"claude-opus-5-5-20260701",
+		"[pool]anthropic/claude-opus-5.5",
+		"claude-sonnet-5-5",
+		"claude-sonnet-5.5",
+		"claude-fable-5-1",
+		"claude-fable-5.1",
+		"claude-fable-5-2",
+		"claude-fable-5.2",
+	}
+	for _, mdl := range yes {
+		if !ClaudeRejectsForcedTool(mdl) {
+			t.Errorf("ClaudeRejectsForcedTool(%q) = false, want true", mdl)
+		}
+	}
+	no := []string{
+		"claude-haiku-5-5",
+		"claude-haiku-5.5",
+		"claude-opus-5",
+		"claude-opus-5-20260701",
+		"claude-sonnet-5",
+		"claude-fable-5",
+		"claude-opus-4-8",
+		"claude-opus-4-7",
+		"claude-opus-4-6",
+		"claude-haiku-4-5-20251001",
+		"claude-opus-5-50",
+		"gpt-6.3-astra",
+		"deepseek-v4.1-flash",
+	}
+	for _, mdl := range no {
+		if ClaudeRejectsForcedTool(mdl) {
+			t.Errorf("ClaudeRejectsForcedTool(%q) = true, want false", mdl)
+		}
+	}
+}
+
+func TestMessagesStreamPreservesSSEErrorDetail(t *testing.T) {
+	var m Metrics
+	sse := "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n"
+	err := parseStream(strings.NewReader(sse), &m)
+	if err == nil || !strings.Contains(err.Error(), "overloaded_error") || !strings.Contains(err.Error(), "Overloaded") {
+		t.Fatalf("expected SSE error type and message preserved, got err=%v", err)
+	}
+
+	var bare Metrics
+	err = parseStream(strings.NewReader("data: {\"type\":\"error\"}\n\n"), &bare)
+	if err == nil || err.Error() != "upstream SSE error" {
+		t.Fatalf("expected bare upstream SSE error fallback, got err=%v", err)
+	}
 }

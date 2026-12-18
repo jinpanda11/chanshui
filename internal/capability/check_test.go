@@ -15,7 +15,7 @@ import (
 
 var sumPairRe = regexp.MustCompile(`equal to (\d+)\+(\d+)`)
 
-func extractToolNameAndArgs(t *testing.T, body map[string]any, mode string) (string, string, int) {
+func extractToolNameAndArgs(t *testing.T, body map[string]any, mode string, requireForced bool) (string, string, int) {
 	t.Helper()
 	var prompt string
 	if mode == "openai" {
@@ -24,8 +24,8 @@ func extractToolNameAndArgs(t *testing.T, body map[string]any, mode string) (str
 		prompt = body["messages"].([]any)[0].(map[string]any)["content"].(string)
 	}
 	tools, _ := body["tools"].([]any)
-	if body["tool_choice"] == nil || len(tools) != 1 {
-		t.Fatalf("missing tool definition: %#v", body["tools"])
+	if len(tools) != 1 || (requireForced && body["tool_choice"] == nil) {
+		t.Fatalf("missing tool definition (requireForced=%v tool_choice=%#v): %#v", requireForced, body["tool_choice"], body["tools"])
 	}
 	toolObj, _ := tools[0].(map[string]any)
 	var toolName string
@@ -62,7 +62,7 @@ func TestStructuredToolProbeAcrossProtocols(t *testing.T) {
 				if respondToolRoundtrip(t, w, body, mode) {
 					return
 				}
-				toolName, nonce, sum := extractToolNameAndArgs(t, body, mode)
+				toolName, nonce, sum := extractToolNameAndArgs(t, body, mode, true)
 				args := map[string]any{"nonce": nonce, "sum": sum}
 				raw, _ := json.Marshal(args)
 				var reply any
@@ -97,7 +97,7 @@ func TestToolsRandomizesNameArithmeticAndConfirmPrefix(t *testing.T) {
 			if respondToolRoundtrip(t, w, body, "anthropic") {
 				return
 			}
-			toolName, nonce, sum := extractToolNameAndArgs(t, body, "anthropic")
+			toolName, nonce, sum := extractToolNameAndArgs(t, body, "anthropic", true)
 			seenNames[toolName] = true
 			args := map[string]any{"nonce": nonce, "sum": sum}
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -145,6 +145,45 @@ func TestNetworkNeedsSearchEvidence(t *testing.T) {
 	}
 }
 
+func TestResponsesWebEvidenceFromActionAndSSE(t *testing.T) {
+	cases := []struct {
+		name string
+		sse  string
+		pass bool
+	}{
+		{
+			name: "open_page_action_url_without_annotations",
+			sse:  "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"web_search_call\",\"status\":\"completed\",\"action\":{\"type\":\"open_page\",\"url\":\"https://github.com/golang/go/releases\"}},{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Latest Go release is go1.26.2\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":8}}}\n\n",
+			pass: true,
+		},
+		{
+			name: "search_action_sources_in_output_item_done",
+			sse: "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"web_search_call\",\"status\":\"completed\",\"action\":{\"type\":\"search\",\"sources\":[{\"type\":\"url\",\"url\":\"https://go.dev/doc/devel/release\"}]}}}\n\n" +
+				"data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"web_search_call\",\"status\":\"completed\"},{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Latest Go release\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":8}}}\n\n",
+			pass: true,
+		},
+		{
+			name: "empty_completed_web_search_call_still_unknown",
+			sse:  "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"web_search_call\",\"status\":\"completed\"},{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"See https://github.com/golang/go/releases\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":8}}}\n\n",
+			pass: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprint(w, tc.sse)
+			}))
+			defer s.Close()
+			res, err := Web(context.Background(), gateway.Client{BaseURL: s.URL, Mode: "openai"}, "gpt-6.3-astra", 10)
+			got := res.Pass != nil && *res.Pass
+			if err != nil || got != tc.pass {
+				t.Fatalf("case %s: got pass=%v status=%s err=%v evidence=%#v", tc.name, got, res.Status, err, res.Evidence)
+			}
+		})
+	}
+}
+
 func TestToolsTurn2ErrorReturnsUnknownAndNilPass(t *testing.T) {
 	calls := 0
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -159,7 +198,7 @@ func TestToolsTurn2ErrorReturnsUnknownAndNilPass(t *testing.T) {
 			_, _ = w.Write([]byte(`{"error":{"type":"invalid_request_error","message":"turn 2 failed"}}`))
 			return
 		}
-		toolName, nonce, sum := extractToolNameAndArgs(t, body, "anthropic")
+		toolName, nonce, sum := extractToolNameAndArgs(t, body, "anthropic", false)
 		args := map[string]any{"nonce": nonce, "sum": sum}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"content": []any{map[string]any{"type": "tool_use", "id": "call_turn1", "name": toolName, "input": args}},
@@ -180,6 +219,61 @@ func TestToolsTurn2ErrorReturnsUnknownAndNilPass(t *testing.T) {
 	}
 	if !strings.Contains(res.Reason, "结果回传") {
 		t.Fatalf("expected roundtrip-error reason, got %q", res.Reason)
+	}
+}
+
+func TestToolsOmitsForcedChoiceOnClaude55AndKeepsOnHaiku55(t *testing.T) {
+	cases := []struct {
+		model       string
+		wantForced  bool
+		rejectForce bool
+	}{
+		{model: "claude-opus-5-5", wantForced: false, rejectForce: true},
+		{model: "claude-opus-5.5", wantForced: false, rejectForce: true},
+		{model: "claude-sonnet-5-5", wantForced: false, rejectForce: true},
+		{model: "claude-fable-5-1", wantForced: false, rejectForce: true},
+		{model: "claude-fable-5-2", wantForced: false, rejectForce: true},
+		{model: "claude-haiku-5-5", wantForced: true, rejectForce: false},
+		{model: "claude-opus-5", wantForced: true, rejectForce: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.model, func(t *testing.T) {
+			var sawForced bool
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]any
+				if e := json.NewDecoder(r.Body).Decode(&body); e != nil {
+					t.Fatal(e)
+				}
+				if respondToolRoundtrip(t, w, body, "anthropic") {
+					return
+				}
+				_, forced := body["tool_choice"]
+				sawForced = forced
+				if tc.rejectForce && forced {
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write([]byte(`{"error":{"type":"invalid_request_error","message":"model does not support forced tool_choice; use auto or none"}}`))
+					return
+				}
+				toolName, nonce, sum := extractToolNameAndArgs(t, body, "anthropic", tc.wantForced)
+				args := map[string]any{"nonce": nonce, "sum": sum}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"content": []any{map[string]any{"type": "tool_use", "id": "call_test", "name": toolName, "input": args}},
+					"usage":   map[string]int{"input_tokens": 10},
+				})
+			}))
+			defer s.Close()
+
+			res, err := Tools(context.Background(), gateway.Client{BaseURL: s.URL, Mode: "anthropic"}, tc.model, 10)
+			if err != nil || res.Pass == nil || !*res.Pass {
+				t.Fatalf("model=%s failed: res=%+v err=%v", tc.model, res, err)
+			}
+			if sawForced != tc.wantForced {
+				t.Fatalf("model=%s sawForced=%v want %v", tc.model, sawForced, tc.wantForced)
+			}
+			if res.Attempts != 2 {
+				t.Fatalf("model=%s attempts=%d want 2 (no wasted 400 roundtrip)", tc.model, res.Attempts)
+			}
+		})
 	}
 }
 func respondToolRoundtrip(t *testing.T, w http.ResponseWriter, body map[string]any, mode string) bool {

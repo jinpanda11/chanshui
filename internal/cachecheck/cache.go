@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"github.com/kiss-kedaya/chanshui/internal/gateway"
+	"github.com/kiss-kedaya/chanshui/internal/polygen"
 	"math"
 	"strings"
 	"time"
@@ -14,10 +15,11 @@ import (
 )
 
 const (
-	cacheSlack             = 64
-	cacheTurns             = 6
-	longReadOnlyMinTurns   = 10
-	longReadOnlyMinHitRate = 0.85
+	cacheSlack                = 64
+	promptCacheMissBlockSlack = 256 + cacheSlack
+	cacheTurns                = 6
+	longReadOnlyMinTurns      = 10
+	longReadOnlyMinHitRate    = 0.85
 )
 
 type Sample struct {
@@ -142,12 +144,57 @@ func FromMetrics(metrics []gateway.Metrics, prefixHash, protocol string, retries
 	if last.Error == "" && last.ReadReported && prev.ReadReported && prev.WriteReported {
 		r.ThirdReadRatio = chainRate(last.Read, prev.Read+prev.Write)
 	}
+	implicitZeroWrite := true
+	for _, s := range r.Samples {
+		if s.Write > 0 {
+			implicitZeroWrite = false
+			break
+		}
+	}
+	promptCacheMissChain := false
+	sawPromptCacheMiss := false
+	sawExplicitWrite := false
+	for _, m := range metrics {
+		if m.Err != "" {
+			continue
+		}
+		if m.PromptCacheMissReported {
+			sawPromptCacheMiss = true
+		} else if m.CacheWriteReported {
+			sawExplicitWrite = true
+		}
+	}
+	if sawPromptCacheMiss && !sawExplicitWrite {
+		promptCacheMissChain = true
+	}
 	var link *Transition
 	for i := 0; i+1 < len(r.Samples); i++ {
 		a, b := r.Samples[i], r.Samples[i+1]
 		tr := Transition{From: i + 1, To: i + 2, Expected: a.Read + a.Write, Actual: b.Read, Delta: b.Read - a.Read - a.Write}
 		if a.Error == "" && b.Error == "" && a.ReadReported && a.WriteReported && b.ReadReported && tr.Expected > 0 {
 			pass := absInt(tr.Delta) <= cacheSlack
+			// Implicit-caching providers (e.g. OpenAI Responses reporting
+			// cache_write_tokens: 0) step cached_tokens up in 128-token
+			// increments as turns accumulate, without reporting cache writes.
+			// Forward growth within the prior turn's total prompt is valid cache
+			// progression, while drops below -64 or fabricated reads above prior
+			// total still fail.
+			if !pass && implicitZeroWrite && tr.Delta > 0 && a.Total > 0 && b.Read <= a.Total+cacheSlack && (b.Total == 0 || b.Read <= b.Total+cacheSlack) {
+				pass = true
+			}
+			// DeepSeek-style implicit block-paged KV caches report uncached tail
+			// tokens via prompt_cache_miss_tokens (not explicit cache_write
+			// breakpoints) and advance prompt_cache_hit_tokens in 64/128/256-token
+			// KV pages. A monotonic hit chain whose uncached tail stays within one
+			// KV page (+64 slack) without over-reading or dropping is valid.
+			if !pass && promptCacheMissChain &&
+				b.Read > 0 &&
+				b.Read >= a.Read-cacheSlack &&
+				tr.Delta >= -promptCacheMissBlockSlack &&
+				tr.Delta <= cacheSlack &&
+				(b.Total == 0 || b.Read <= b.Total+cacheSlack) {
+				pass = true
+			}
 			tr.Pass = &pass
 		}
 		r.Transitions = append(r.Transitions, tr)
@@ -168,11 +215,16 @@ func FromMetrics(metrics []gateway.Metrics, prefixHash, protocol string, retries
 		return r
 	}
 	// Some Responses gateways do not report the first cache read until the
-	// third turn. Find growth anywhere before the final validated link rather
-	// than requiring it specifically on turn two.
+	// third turn, and warm implicit-cache chains can cross the next 128-token
+	// bucket on the final turn. Find growth across the chain rather than
+	// requiring it specifically on turn two.
 	grew := false
 	initial := r.Samples[0].Read
-	for _, s := range r.Samples[1 : len(r.Samples)-1] {
+	grewEnd := len(r.Samples) - 1
+	if implicitZeroWrite || promptCacheMissChain {
+		grewEnd = len(r.Samples)
+	}
+	for _, s := range r.Samples[1:grewEnd] {
 		if s.Error == "" && s.ReadReported && s.WriteReported && s.Read+s.Write > initial+cacheSlack {
 			grew = true
 			break
@@ -203,12 +255,32 @@ func FromMetrics(metrics []gateway.Metrics, prefixHash, protocol string, retries
 		r.Reason = "缓存链在中间轮次整段丢失：该轮读取为 0，缓存被当成新前缀重新写入。末轮命中不能掩盖中途换路或换号。"
 		return r
 	}
+	if promptCacheMissChain {
+		for i := 0; i < len(r.Transitions)-1; i++ {
+			if r.Transitions[i].Pass != nil && !*r.Transitions[i].Pass {
+				fail := false
+				r.Pass = &fail
+				r.Status = "mismatch"
+				r.Reason = "缓存链在中间轮次出现读取回退或未接续，疑似中途换路或换号。"
+				if r.RetriesObserved {
+					r.Reason += " 本组发生重试，首次成功样本可能不是冷缓存；重试用量未计入样本命中率。"
+				}
+				return r
+			}
+		}
+	}
 	r.Pass = link.Pass
 	r.Status = "mismatch"
 	r.Reason = "上一轮读加写与末轮读相差超过 64 token。末轮缓存率是末轮读取除以上一轮读加写。"
 	if *link.Pass {
 		r.Status = "pass"
-		r.Reason = "上一轮读加写与末轮读相差不超过 64 token。末轮缓存率是末轮读取除以上一轮读加写，相等为 100%。"
+		if implicitZeroWrite && link.Delta > cacheSlack {
+			r.Reason = "上游未报缓存写入（隐式缓存）；末轮缓存读取向前增长且未超前轮总输入，验证通过。"
+		} else if promptCacheMissChain && link.Delta < -cacheSlack {
+			r.Reason = "上游按块对齐隐式缓存（prompt_cache_miss_tokens）；末轮缓存读取单调衔接且未命中尾块在单块粒度内，验证通过。"
+		} else {
+			r.Reason = "上一轮读加写与末轮读相差不超过 64 token。末轮缓存率是末轮读取除以上一轮读加写，相等为 100%。"
+		}
 	}
 	if r.RetriesObserved {
 		r.Reason += " 本组发生重试，首次成功样本可能不是冷缓存；重试用量未计入样本命中率。"
@@ -375,13 +447,7 @@ func prefixSentences(model string) int {
 }
 
 func cacheSystemText(n int) string {
-	var b strings.Builder
-	b.Grow(n * 64)
-	b.WriteString("Stable agent brief. Keep this document byte-for-byte identical across turns.\n")
-	for i := 1; i <= n; i++ {
-		fmt.Fprintf(&b, "Cache prefix sentence %03d remains byte for byte identical.\n", i)
-	}
-	return b.String()
+	return polygen.TechDoc(n * 14)
 }
 
 func cacheTurnPrompt(i int) string {

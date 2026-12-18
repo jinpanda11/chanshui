@@ -147,6 +147,12 @@ export function requiresVisionAccuracy(model: string): boolean {
   return false;
 }
 
+export function isFlagshipGPTReasoning(model: string): boolean {
+  if (!requiresVisionAccuracy(model) || modelFamily(model) !== "gpt") return false;
+  const m = unqualifiedModel(model || "");
+  return !/-(?:mini|nano|chat|instant|lite|flash)(?:-|$)/.test(m);
+}
+
 // Mirrors detectVisionOCRInjection on the Go side: catches relays that run an
 // external K-line pixel-measurement script and inject text measurements into
 // our image-only vision probe.
@@ -279,6 +285,9 @@ function claimDiffers(requested: string, family: string, topModel: string): bool
     // A non-dated version claim is compatible with any dated baseline of the
     // same version; the report still shows which date matched.
     if (claimed === "deepseekv41flash" && actual.startsWith("deepseekv41flash")) return false;
+    // Upstream numeric bank merges gpt-6-astra and gpt-6.1-sol into one
+    // baseline ("gpt-6-astra", display "gpt-6-astra/6.1-sol").
+    if (claimed === "gpt61sol" && actual === "gpt6astra") return false;
     if (want === "claude") {
       if (claimed.startsWith(actual) && /^20\d{6}$/.test(claimed.slice(actual.length))) return false;
       if (actual.startsWith(claimed) && /^20\d{6}$/.test(actual.slice(claimed.length))) return false;
@@ -505,6 +514,31 @@ const ANTICHEAT_CODE_TABLE: Record<string, Omit<AntiCheatCodeMeta, "code">> = {
     tier: "B",
     label: "本地模拟篡改拒签报错",
     tip: "篡改签名报错文本命中本地模拟拦截规则特征。",
+  },
+  thinking_shim_forged_400: {
+    tier: "B",
+    label: "伪造篡改拒签垫片",
+    tip: "篡改思维链签名后触发代理伪造的 HTTP 400 拒签垫片，非官方原生签名校验。",
+  },
+  jev_identity_model_split: {
+    tier: "B",
+    label: "同单物理身份模型分裂",
+    tip: "同一次检测内不同物理探针暴露相互冲突的底层模型型号，确认为按探针定向分流或换芯。",
+  },
+  jev_sticky_token_drop: {
+    tier: "B",
+    label: "同会话输入 Token 异常负增长",
+    tip: "同一多轮粘性会话追加上下文后上游计费输入 Token 反向减少，暴露中途切池或请求分流劫持。",
+  },
+  jev_sticky_sig_switch: {
+    tier: "B",
+    label: "粘性会话中途切池断签",
+    tip: "同一粘性会话前序轮次具备原生思考签名，切换敏感探针后签名骤失，暴露中途切池分流。",
+  },
+  jev_selective_injection_split: {
+    tier: "B",
+    label: "跨探针选择性注入分流",
+    tip: "同单内不同探针呈现系统性的隐藏注入/开销分叉，确认为针对特定探针的选择性分流。",
   },
   pelican_static_replay: {
     tier: "B",
@@ -801,6 +835,15 @@ export function reportVerdict(v: DetectVerdict, fp: FingerprintState, model?: st
       );
     }
   }
+  const acWarnings = ac?.warnings ?? [];
+  if (acWarnings.length > 0) {
+    add(
+      "note",
+      "反作弊待观察提示（{n} 项，不计分不判假）",
+      { n: acWarnings.length },
+      "anticheat-warnings",
+    );
+  }
   const visionOCRHit = detectVisionOCRInjection(v.vision);
   const hasVisionOCRSig = Boolean(ac?.signals?.some((s) => s.code === "vision_ocr_injection"));
   if (visionOCRHit && !hasVisionOCRSig) {
@@ -926,19 +969,59 @@ export function reportVerdict(v: DetectVerdict, fp: FingerprintState, model?: st
   }
   const gpo = v.gpt_official;
   if (gpo && !gpo.error) {
+    const effScaleCheck = (gpo.checks ?? []).find((c) => c.name === "effort_scaling");
     if (gpo.softland_detected) {
       add("bad", "GPT 官方协议检测到非法参数 HTTP 200 软着陆伪装，疑似非官方 GPT 渠道", undefined, "gpt_official");
+    } else if (gpo.effort_clamped) {
+      add("bad", "GPT 推理档位遭静默降档或剥离推理，存在明显降智", undefined, "gpt_official");
     } else if (gpo.status === "unofficial") {
       add("bad", "GPT 官方协议未通过（核心 {a}/{b}），判定为非官方渠道", {
         a: gpo.hard_passed,
         b: gpo.hard_total,
       }, "gpt_official");
+    } else if (effScaleCheck && !effScaleCheck.skipped && !effScaleCheck.pass) {
+      add("warn", "GPT 高低档推理消耗未随 effort 提升，疑似锁低档降智", undefined, "gpt_official");
     } else if (gpo.status === "suspicious") {
       add("warn", "GPT 官方协议存在异常（核心 {a}/{b}），疑似代理改写", {
         a: gpo.hard_passed,
         b: gpo.hard_total,
       }, "gpt_official");
     }
+  }
+  const idSig = v.identity_signals;
+  if (idSig && idSig.status === "split" && !acCodes.has("jev_identity_model_split")) {
+    const models = (idSig.split_models ?? []).filter(Boolean).join(" / ");
+    add(
+      "bad",
+      models ? "API 物理身份检出同单模型分裂（{models}）" : "API 物理身份检出同单模型分裂",
+      models ? { models } : undefined,
+      "identity_signals",
+    );
+  } else if (idSig && idSig.status === "named_other") {
+    const named = (idSig.named_model || "").trim();
+    add(
+      "bad",
+      named ? "API 物理身份直指实际模型 {model}，与声称不符" : "API 物理身份直指其他底层模型，与声称不符",
+      named ? { model: named } : undefined,
+      "identity_signals",
+    );
+  } else if (idSig && idSig.status === "swallowed") {
+    add("warn", "中转静默吞掉 reasoning_effort 参数，存在降智风险", undefined, "identity_signals");
+  }
+  const stealth = v.stealth_session;
+  if (
+    stealth &&
+    stealth.status === "split_confirmed" &&
+    !acCodes.has("jev_sticky_token_drop") &&
+    !acCodes.has("jev_sticky_sig_switch")
+  ) {
+    const poolModel = (stealth.pool_named_model || "").trim();
+    add(
+      "bad",
+      poolModel ? "同会话粘性检测检出中途分流（底层池暴露 {model}）" : "同会话粘性检测检出中途分流",
+      poolModel ? { model: poolModel } : undefined,
+      "stealth_session",
+    );
   }
   const ti = v.token_inflation;
   if (ti && !ti.error && ti.status === "inflated") {
@@ -976,12 +1059,17 @@ export function reportVerdict(v: DetectVerdict, fp: FingerprintState, model?: st
     iq: questions.length > 0 && questions.filter((q) => q.error).length * 2 > questions.length,
   };
   const isChannelMode = total.mode === "channel";
+  const strictVision = Boolean(model && requiresVisionAccuracy(model));
+  const flagshipGPT = Boolean(model && isFlagshipGPTReasoning(model));
   const matchedNumeric = Boolean(
     f && !f.error && f.basis === "numeric" && !f.low_confidence && fp === "match",
   );
   if (iq && typeof iq.score === "number" && !errored.iq) {
     if (isChannelMode) {
-      if (v.capability?.low_alert === true || (iq.score < 40 && !matchedNumeric)) {
+      const flagshipIQCollapse = flagshipGPT && iq.complete !== false && iq.score < 60;
+      if (flagshipIQCollapse) {
+        add("warn", "旗舰模型推理实测仅 {n}/100，明显低于同代基线，疑似降档降智", { n: iq.score }, "iq");
+      } else if (v.capability?.low_alert === true || (iq.score < 40 && !matchedNumeric)) {
         add("warn", "能力实测异常偏低：推理 {n}/100", { n: iq.score }, "iq");
       }
     } else if (iq.score <= 60) {
@@ -989,7 +1077,6 @@ export function reportVerdict(v: DetectVerdict, fp: FingerprintState, model?: st
     }
   }
   const vis = v.vision;
-  const strictVision = Boolean(model && requiresVisionAccuracy(model));
   const hasVisionAntiCheat =
     Boolean(visionOCRHit) ||
     Boolean(visionHiddenCheat) ||
@@ -1095,6 +1182,7 @@ const GPT_CHIP_TIPS: Record<string, string> = {
   strictness: "核验非法 input 结构与协议枚举是否严格返回 HTTP 400 拒绝。",
   bounds: "核验越界采样参数边界（Codex/推理网关可能归一化剥离，作参考项）。",
   effort: "核验 reasoning.effort 推理档位参数校验与支持情况。",
+  effort_scaling: "对比 reasoning.effort=low 与 high 在约束求解题上的实际推理消耗与回显档位，识别静默锁低档或剥离推理降智。",
   encrypted: "核验响应是否返回官方加密推理块（reasoning / encrypted_content）。",
 };
 
@@ -1330,6 +1418,13 @@ export function gptChannelChips(v: DetectVerdict): Chip[] {
     else push("effort", "推理参数", effort.pass ? "支持" : "异常", effort.pass ? "ok" : "no");
   }
 
+  const effScale = checks.get("effort_scaling");
+  if (effScale) {
+    if (effScale.skipped) push("effort_scaling", "推理档位", "不定", "unsure");
+    else if (gpo.effort_clamped) push("effort_scaling", "推理档位", "锁档降智", "no");
+    else push("effort_scaling", "推理档位", effScale.pass ? "生效" : "未扩展", effScale.pass ? "ok" : "warn");
+  }
+
   const enc = checks.get("encrypted_reasoning");
   if (enc) {
     if (enc.skipped) push("encrypted", "加密推理块", "不定", "unsure");
@@ -1366,9 +1461,11 @@ function hasAnySectionData(v: DetectVerdict | null | undefined): boolean {
       v.gpt_official ||
       v.tokenizer ||
       v.identity_signals ||
+      v.stealth_session ||
       v.token_inflation ||
       v.pelican ||
-      v.anticheat?.detected,
+      v.anticheat?.detected ||
+      (v.anticheat?.warnings?.length ?? 0) > 0,
   );
 }
 

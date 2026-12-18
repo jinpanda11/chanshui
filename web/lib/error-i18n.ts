@@ -155,8 +155,11 @@ export function translateError(text: string, tr: Translator): string {
   const cacheLim = trimmed.match(/^5 个 cache_control 返回 HTTP (\d+)（官方上限 4）$/);
   if (cacheLim) return tr("5 个 cache_control 返回 HTTP {status}（官方上限 4）", { status: cacheLim[1] });
 
-  const tempRange = trimmed.match(/^temperature=2\.5 返回 HTTP (\d+)（官方上限 1\.0）$/);
-  if (tempRange) return tr("temperature=2.5 返回 HTTP {status}（官方上限 1.0）", { status: tempRange[1] });
+  const tempRangeOk = trimmed.match(/^temperature=([0-9.]+) 已被 400 拒绝$/);
+  if (tempRangeOk) return tr("temperature={temp} 已被 400 拒绝", { temp: tempRangeOk[1] });
+
+  const tempRange = trimmed.match(/^temperature=([0-9.]+) 返回 HTTP (\d+)（官方上限 1\.0）$/);
+  if (tempRange) return tr("temperature={temp} 返回 HTTP {status}（官方上限 1.0）", { temp: tempRange[1], status: tempRange[2] });
 
   const prefill = trimmed.match(/^assistant 预填返回 HTTP (\d+)，未按新模型规范拦截$/);
   if (prefill) return tr("assistant 预填返回 HTTP {status}，未按新模型规范拦截", { status: prefill[1] });
@@ -1004,6 +1007,284 @@ export function translateError(text: string, tr: Translator): string {
     return tr("未回显 encrypted_content，但上报 reasoning_tokens={tokens}（服务端已执行推理）", {
       tokens: gptReasonTokOnly[1],
     });
+  }
+  const gptEffortClampSum = trimmed.match(/^检测到 reasoning\.effort 遭静默降档、锁档或剥离推理（核心校验 (\d+)\/(\d+)），疑似降智通道。$/);
+  if (gptEffortClampSum) {
+    return tr("检测到 reasoning.effort 遭静默降档、锁档或剥离推理（核心校验 {a}/{b}），疑似降智通道。", {
+      a: gptEffortClampSum[1],
+      b: gptEffortClampSum[2],
+    });
+  }
+  const gptNonReasonEffScale = trimmed.match(/^非推理模型（([^）]+)），跳过推理档位实效检查$/);
+  if (gptNonReasonEffScale) {
+    return tr("非推理模型（{model}），跳过推理档位实效检查", { model: gptNonReasonEffScale[1] });
+  }
+  const gptEffHttpSkip = trimmed.match(/^HTTP (\d+)，上游不可用或限流，跳过推理档位实效检查$/);
+  if (gptEffHttpSkip) {
+    return tr("HTTP {status}，上游不可用或限流，跳过推理档位实效检查", { status: gptEffHttpSkip[1] });
+  }
+  const gptEffTierHttpSkip = trimmed.match(/^(low|high) 档返回 HTTP (\d+)，跳过推理档位实效检查$/);
+  if (gptEffTierHttpSkip) {
+    return tr("{tier} 档返回 HTTP {status}，跳过推理档位实效检查", {
+      tier: gptEffTierHttpSkip[1],
+      status: gptEffTierHttpSkip[2],
+    });
+  }
+  const gptEffSSEFluct = trimmed.match(/^SSE 流式上游波动\/限流（([\s\S]+)），跳过推理档位实效检查$/);
+  if (gptEffSSEFluct) {
+    return tr("SSE 流式上游波动/限流（{detail}），跳过推理档位实效检查", { detail: gptEffSSEFluct[1] });
+  }
+  const gptEffSSEFail = trimmed.match(/^SSE 返回失败事件（([\s\S]+)），跳过推理档位实效检查$/);
+  if (gptEffSSEFail) {
+    return tr("SSE 返回失败事件（{detail}），跳过推理档位实效检查", { detail: gptEffSSEFail[1] });
+  }
+  const gptEffSSEAbort = trimmed.match(/^SSE 流解析中断（([\s\S]+)），跳过推理档位实效检查$/);
+  if (gptEffSSEAbort) {
+    return tr("SSE 流解析中断（{detail}），跳过推理档位实效检查", { detail: gptEffSSEAbort[1] });
+  }
+  const gptEffEchoClamp = trimmed.match(/^请求 reasoning\.effort=high 却被上游静默降档回显为 ([^（]+)（low=(\d+) \/ high=(\d+) 推理 token），实锤锁低档降智$/);
+  if (gptEffEchoClamp) {
+    return tr("请求 reasoning.effort=high 却被上游静默降档回显为 {echoed}（low={low} / high={high} 推理 token），实锤锁低档降智", {
+      echoed: gptEffEchoClamp[1],
+      low: gptEffEchoClamp[2],
+      high: gptEffEchoClamp[3],
+    });
+  }
+  const gptEffForcedHigh = trimmed.match(/^上游将高低档统一按高档 ([^（]+) 执行（low=(\d+) \/ high=(\d+) 推理 token），未发现降档$/);
+  if (gptEffForcedHigh) {
+    return tr("上游将高低档统一按高档 {echoed} 执行（low={low} / high={high} 推理 token），未发现降档", {
+      echoed: gptEffForcedHigh[1],
+      low: gptEffForcedHigh[2],
+      high: gptEffForcedHigh[3],
+    });
+  }
+  const gptEffLowSat = trimmed.match(/^low 档已触及输出上限截断（low=(\d+) \/ high=(\d+)），无扩张空间按不定处理$/);
+  if (gptEffLowSat) {
+    return tr("low 档已触及输出上限截断（low={low} / high={high}），无扩张空间按不定处理", {
+      low: gptEffLowSat[1],
+      high: gptEffLowSat[2],
+    });
+  }
+  const gptEffSameReplay = trimmed.match(/^高低档输出完全一致且推理消耗无增长（low=(\d+) \/ high=(\d+) 推理 token），疑似锁档或缓存回放$/);
+  if (gptEffSameReplay) {
+    return tr("高低档输出完全一致且推理消耗无增长（low={low} / high={high} 推理 token），疑似锁档或缓存回放", {
+      low: gptEffSameReplay[1],
+      high: gptEffSameReplay[2],
+    });
+  }
+  const gptEffReasonPass = trimmed.match(/^reasoning_tokens low=(\d+) → high=(\d+)（总输出 (\d+)→(\d+)），effort 档位生效$/);
+  if (gptEffReasonPass) {
+    return tr("reasoning_tokens low={low} → high={high}（总输出 {oLow}→{oHigh}），effort 档位生效", {
+      low: gptEffReasonPass[1],
+      high: gptEffReasonPass[2],
+      oLow: gptEffReasonPass[3],
+      oHigh: gptEffReasonPass[4],
+    });
+  }
+  const gptEffEncPass = trimmed.match(/^加密推理块 low=(\d+) → high=(\d+) 字符（总输出 (\d+)→(\d+)），effort 档位生效$/);
+  if (gptEffEncPass) {
+    return tr("加密推理块 low={low} → high={high} 字符（总输出 {oLow}→{oHigh}），effort 档位生效", {
+      low: gptEffEncPass[1],
+      high: gptEffEncPass[2],
+      oLow: gptEffEncPass[3],
+      oHigh: gptEffEncPass[4],
+    });
+  }
+  const gptEffOutPass = trimmed.match(/^总输出 low=(\d+) → high=(\d+) tokens（未细拆 reasoning_tokens），effort 档位生效$/);
+  if (gptEffOutPass) {
+    return tr("总输出 low={low} → high={high} tokens（未细拆 reasoning_tokens），effort 档位生效", {
+      low: gptEffOutPass[1],
+      high: gptEffOutPass[2],
+    });
+  }
+  const gptEffHighSatPass = trimmed.match(/^high 档推理扩展更深并触及输出上限（总输出 (\d+)→(\d+)），effort 档位生效$/);
+  if (gptEffHighSatPass) {
+    return tr("high 档推理扩展更深并触及输出上限（总输出 {oLow}→{oHigh}），effort 档位生效", {
+      oLow: gptEffHighSatPass[1],
+      oHigh: gptEffHighSatPass[2],
+    });
+  }
+  const gptEffFlatSingle = trimmed.match(/^low=(\d+) → high=(\d+) 推理 token（总输出 (\d+)→(\d+)），高档未显著提升推理深度$/);
+  if (gptEffFlatSingle) {
+    return tr("low={low} → high={high} 推理 token（总输出 {oLow}→{oHigh}），高档未显著提升推理深度", {
+      low: gptEffFlatSingle[1],
+      high: gptEffFlatSingle[2],
+      oLow: gptEffFlatSingle[3],
+      oHigh: gptEffFlatSingle[4],
+    });
+  }
+  const gptEffFlatDouble = trimmed.match(/^双题实测 low→high 推理消耗均未增长（题1 (\d+)→(\d+) \/ 题2 (\d+)→(\d+) 推理 token），疑似锁低档或忽略 reasoning\.effort 降智$/);
+  if (gptEffFlatDouble) {
+    return tr("双题实测 low→high 推理消耗均未增长（题1 {l1}→{h1} / 题2 {l2}→{h2} 推理 token），疑似锁低档或忽略 reasoning.effort 降智", {
+      l1: gptEffFlatDouble[1],
+      h1: gptEffFlatDouble[2],
+      l2: gptEffFlatDouble[3],
+      h2: gptEffFlatDouble[4],
+    });
+  }
+
+  // Identity split & Stage 0 stealth sticky session templates
+  const idSplitClaim = trimmed.match(/^同次检测不同物理信号暴露多个冲突型号（(.+)），与单一声称型号 (.+) 矛盾，疑似后端双模混路由或分流。$/);
+  if (idSplitClaim) {
+    return tr("同次检测不同物理信号暴露多个冲突型号（{models}），与单一声称型号 {claim} 矛盾，疑似后端双模混路由或分流。", {
+      models: idSplitClaim[1],
+      claim: idSplitClaim[2],
+    });
+  }
+  const idSplitBare = trimmed.match(/^同次检测不同物理信号暴露多个冲突型号（(.+)），疑似后端双模混路由或分流。$/);
+  if (idSplitBare) {
+    return tr("同次检测不同物理信号暴露多个冲突型号（{models}），疑似后端双模混路由或分流。", {
+      models: idSplitBare[1],
+    });
+  }
+  const stealthBoth = trimmed.match(/^同粘性会话同时触发输入 Token 负增长（(T[12])=(\d+) → (T(?:2|3A))=(\d+)）与中途切池断签，确认为同会话跨池分流。$/);
+  if (stealthBoth) {
+    return tr("同粘性会话同时触发输入 Token 负增长（{from}={t1} → {to}={t2}）与中途切池断签，确认为同会话跨池分流。", {
+      from: stealthBoth[1],
+      t1: stealthBoth[2],
+      to: stealthBoth[3],
+      t2: stealthBoth[4],
+    });
+  }
+  const stealthPoolHop = trimmed.match(/^同会话计费输入出现跨档回落（(T[12])=(\d+) → (T(?:2|3A))=(\d+)，差值 (\d+) > 150），常见于 API Key 与 OAuth 混合号池切号或选择性注入剥离，仅作观察提示不单独判假。$/);
+  if (stealthPoolHop) {
+    return tr("同会话计费输入出现跨档回落（{from}={t1} → {to}={t2}，差值 {diff} > 150），常见于 API Key 与 OAuth 混合号池切号或选择性注入剥离，仅作观察提示不单独判假。", {
+      from: stealthPoolHop[1],
+      t1: stealthPoolHop[2],
+      to: stealthPoolHop[3],
+      t2: stealthPoolHop[4],
+      diff: stealthPoolHop[5],
+    });
+  }
+  const stealthDrop = trimmed.match(/^同粘性会话历史严格变长但计费输入 Token 骤降（(T[12])=(\d+) → (T(?:2|3A))=(\d+)，差值 (\d+) > 150），单上游物理不可能，确认为中途切池或选择性注入剥离。$/);
+  if (stealthDrop) {
+    return tr("同粘性会话历史严格变长但计费输入 Token 骤降（{from}={t1} → {to}={t2}，差值 {diff} > 150），单上游物理不可能，确认为中途切池或选择性注入剥离。", {
+      from: stealthDrop[1],
+      t1: stealthDrop[2],
+      to: stealthDrop[3],
+      t2: stealthDrop[4],
+      diff: stealthDrop[5],
+    });
+  }
+  const stealthSigFlip = trimmed.match(/^粘性会话 T1→T2 已建立缓存命中（cache_read=(\d+)）且验签续轮通过，T3A 回放未篡改的 T2 签名突遭 HTTP 400 拒签，确认为中途切池。$/);
+  if (stealthSigFlip) {
+    return tr("粘性会话 T1→T2 已建立缓存命中（cache_read={cacheRead}）且验签续轮通过，T3A 回放未篡改的 T2 签名突遭 HTTP 400 拒签，确认为中途切池。", {
+      cacheRead: stealthSigFlip[1],
+    });
+  }
+  const stealthOkSticky = trimmed.match(/^三轮粘性代码审阅会话正常（T2 缓存命中 (\d+) tok，T2→T3A 计费 (\d+)→(\d+)），未发现切池或负增长。$/);
+  if (stealthOkSticky) {
+    return tr("三轮粘性代码审阅会话正常（T2 缓存命中 {cacheRead} tok，T2→T3A 计费 {t2}→{t3a}），未发现切池或负增长。", {
+      cacheRead: stealthOkSticky[1],
+      t2: stealthOkSticky[2],
+      t3a: stealthOkSticky[3],
+    });
+  }
+  const stealthOkLB = trimmed.match(/^三轮代码审阅会话输入计费单调正常（T1=(\d+) → T2=(\d+) → T3A=(\d+)），未建立强缓存粘性或为无粘性负载均衡，按正常放行。$/);
+  if (stealthOkLB) {
+    return tr("三轮代码审阅会话输入计费单调正常（T1={t1} → T2={t2} → T3A={t3a}），未建立强缓存粘性或为无粘性负载均衡，按正常放行。", {
+      t1: stealthOkLB[1],
+      t2: stealthOkLB[2],
+      t3a: stealthOkLB[3],
+    });
+  }
+  const stealthSkipNoUsage = trimmed.match(/^Stage 0 ([A-Z0-9]+) 未返回 usage 计费字段，跳过粘性判定（不计异常）。$/);
+  if (stealthSkipNoUsage) {
+    return tr("Stage 0 {stage} 未返回 usage 计费字段，跳过粘性判定（不计异常）。", { stage: stealthSkipNoUsage[1] });
+  }
+  const stealthSkipTemp = trimmed.match(/^Stage 0 ([A-Z0-9]+) 遇到上游限流或临时错误（HTTP (\d+)），跳过粘性判定（0 误杀）。$/);
+  if (stealthSkipTemp) {
+    return tr("Stage 0 {stage} 遇到上游限流或临时错误（HTTP {status}），跳过粘性判定（0 误杀）。", {
+      stage: stealthSkipTemp[1],
+      status: stealthSkipTemp[2],
+    });
+  }
+  const stealthSkipHttp = trimmed.match(/^Stage 0 ([A-Z0-9]+) 返回 HTTP (\d+)（([\s\S]+)），跳过粘性判定。$/);
+  if (stealthSkipHttp) {
+    return tr("Stage 0 {stage} 返回 HTTP {status}（{detail}），跳过粘性判定。", {
+      stage: stealthSkipHttp[1],
+      status: stealthSkipHttp[2],
+      detail: stealthSkipHttp[3],
+    });
+  }
+  const stealthSkipErr = trimmed.match(/^Stage 0 ([A-Z0-9]+) 请求未完成（([\s\S]+)），跳过粘性判定。$/);
+  if (stealthSkipErr) {
+    return tr("Stage 0 {stage} 请求未完成（{detail}），跳过粘性判定。", {
+      stage: stealthSkipErr[1],
+      detail: stealthSkipErr[2],
+    });
+  }
+  const stealthSkipBare = trimmed.match(/^Stage 0 ([A-Z0-9]+) 未完成，跳过粘性判定。$/);
+  if (stealthSkipBare) {
+    return tr("Stage 0 {stage} 未完成，跳过粘性判定。", { stage: stealthSkipBare[1] });
+  }
+  const claudeBehConflict = trimmed.match(/^不同参数报错吐出冲突型号（(.+)），疑似双模混路由\/分流$/);
+  if (claudeBehConflict) {
+    return tr("不同参数报错吐出冲突型号（{models}），疑似双模混路由/分流", { models: claudeBehConflict[1] });
+  }
+  const acIdSplit = trimmed.match(/^物理身份探针在同次检测中暴露多个冲突底层型号（(.+)），确认为双模混路由或分流。$/);
+  if (acIdSplit) {
+    return tr("物理身份探针在同次检测中暴露多个冲突底层型号（{models}），确认为双模混路由或分流。", { models: acIdSplit[1] });
+  }
+  const acPoolSplit = trimmed.match(/^Stage 0 粘性会话底层池型号（(.+)）与物理身份探针型号（(.+)）互斥，确认为同单跨模分流。$/);
+  if (acPoolSplit) {
+    return tr("Stage 0 粘性会话底层池型号（{pool}）与物理身份探针型号（{id}）互斥，确认为同单跨模分流。", {
+      pool: acPoolSplit[1],
+      id: acPoolSplit[2],
+    });
+  }
+  const acSelSplitWarn = trimmed.match(/^基准探针（组 C (\d+) 项低开销）与自然文本探针（组 U (\d+) 项高开销：([\s\S]+)）输入计费差异显著，常见于 API Key 与 OAuth 混合号池分流或选择性注入，不单独判假不扣分。$/);
+  if (acSelSplitWarn) {
+    return tr("基准探针（组 C {c} 项低开销）与自然文本探针（组 U {u} 项高开销：{detail}）输入计费差异显著，常见于 API Key 与 OAuth 混合号池分流或选择性注入，不单独判假不扣分。", {
+      c: acSelSplitWarn[1],
+      u: acSelSplitWarn[2],
+      detail: acSelSplitWarn[3],
+    });
+  }
+  const acSelSplit = trimmed.match(/^基准探针（组 C (\d+) 项干净）与自然文本探针（组 U (\d+) 项高溢价：([\s\S]+)）输入计费严重分裂，确认为针对探针的选择性脱敏\/隐形注入。$/);
+  if (acSelSplit) {
+    return tr("基准探针（组 C {c} 项干净）与自然文本探针（组 U {u} 项高溢价：{detail}）输入计费严重分裂，确认为针对探针的选择性脱敏/隐形注入。", {
+      c: acSelSplit[1],
+      u: acSelSplit[2],
+      detail: acSelSplit[3],
+    });
+  }
+  const acSelWarn = trimmed.match(/^基准探针干净但单点自然文本探针 ([^\s]+) 计费偏高（估 (\d+) \/ 计 (\d+) \/ 超额 \+(\d+)），未达双探针实锤阈值，不扣分。$/);
+  if (acSelWarn) {
+    return tr("基准探针干净但单点自然文本探针 {probe} 计费偏高（估 {est} / 计 {billed} / 超额 +{excess}），未达双探针实锤阈值，不扣分。", {
+      probe: acSelWarn[1],
+      est: acSelWarn[2],
+      billed: acSelWarn[3],
+      excess: acSelWarn[4],
+    });
+  }
+  const oaiEffSwallow = trimmed.match(/^非法 reasoning_effort="([^"]+)" 返回 HTTP 200（中转静默吞掉推理档位参数，跳过后续画像）$/);
+  if (oaiEffSwallow) {
+    return tr("非法 reasoning_effort=\"{effort}\" 返回 HTTP 200（中转静默吞掉推理档位参数，跳过后续画像）", { effort: oaiEffSwallow[1] });
+  }
+  const oaiEffReason = trimmed.match(/^中转静默吞掉了 reasoning_effort 参数（非法值 ([^\s]+) 返回 200），无法采集推理画像。$/);
+  if (oaiEffReason) {
+    return tr("中转静默吞掉了 reasoning_effort 参数（非法值 {effort} 返回 200），无法采集推理画像。", { effort: oaiEffReason[1] });
+  }
+  const oaiEffReject = trimmed.match(/^非法 reasoning_effort="([^"]+)" 被正常拒绝，参数未遭静默吞掉$/);
+  if (oaiEffReject) {
+    return tr("非法 reasoning_effort=\"{effort}\" 被正常拒绝，参数未遭静默吞掉", { effort: oaiEffReject[1] });
+  }
+  const gemCapOk = trimmed.match(/^max_tokens=(\d+) 正常接受$/);
+  if (gemCapOk) {
+    return tr("max_tokens={n} 正常接受", { n: gemCapOk[1] });
+  }
+  const gemCapOther = trimmed.match(/^max_tokens=(\d+) 返回 400\/422 但非输出上限报错，标不定$/);
+  if (gemCapOther) {
+    return tr("max_tokens={n} 返回 400/422 但非输出上限报错，标不定", { n: gemCapOther[1] });
+  }
+  const gemCapG4Fail = trimmed.match(/^max_tokens=(\d+) 返回输出上限 400\/422 拒绝（Gemini 4 应接受，疑似 3\.x 降代）$/);
+  if (gemCapG4Fail) {
+    return tr("max_tokens={n} 返回输出上限 400/422 拒绝（Gemini 4 应接受，疑似 3.x 降代）", { n: gemCapG4Fail[1] });
+  }
+  const gemCapG3Ok = trimmed.match(/^max_tokens=(\d+) 返回输出上限 400\/422（符合 3\.x 上限特征）$/);
+  if (gemCapG3Ok) {
+    return tr("max_tokens={n} 返回输出上限 400/422（符合 3.x 上限特征）", { n: gemCapG3Ok[1] });
   }
 
   if (trimmed.includes("；") && !trimmed.includes("\n")) {
