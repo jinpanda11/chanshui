@@ -302,9 +302,38 @@ type dynamicTrapRun struct {
 	attr    fingerprint.Attribution
 }
 
+const uncalibratedReferenceCalibration = "inherited_candidate_weights_not_recalibrated"
+
+func isUncalibratedLocalRef(bank *fingerprint.Bank, modelID string) bool {
+	if bank == nil || modelID == "" {
+		return false
+	}
+	ref := bank.NumericModel(modelID)
+	return ref != nil && ref.ReferenceSamples > 0
+}
+
+func isUncalibratedRefMap(fp map[string]any) bool {
+	if fp == nil {
+		return false
+	}
+	ref, ok := fp["reference"].(map[string]any)
+	if !ok {
+		return false
+	}
+	cal, _ := ref["calibration"].(string)
+	return cal == uncalibratedReferenceCalibration
+}
+
 func evalConfirmedTrapExposure(model, claimedFamily string, outs []fingerprint.Output, bank *fingerprint.Bank, minOutputs int) map[string]any {
 	combined := fingerprint.Attribute(outs, bank)
 	if combined.UsedOutputs < minOutputs {
+		return nil
+	}
+	// Single-provider local reference baselines inherit the upstream library's
+	// softmax temperature without cross-provider recalibration and explicitly
+	// disclaim standalone identity proof. Never allow them to stamp confirmed
+	// red anti-cheat ("fp_dynamic_trap_mismatch") on dynamic trap draws.
+	if isUncalibratedLocalRef(bank, combined.TopModel) {
 		return nil
 	}
 	if integrity.FingerprintState(model, combined.Family, combined.TopModel) != integrity.FingerprintFake {
@@ -635,7 +664,7 @@ func (s *Server) numericCore(ctx context.Context, g gateway.Client, q Request, e
 		out["dynamic_trap_exposed"] = dynamicTrapExposed
 	}
 	if ref := bank.NumericModel(a.TopModel); ref != nil && ref.ReferenceSamples > 0 {
-		out["reference"] = map[string]any{"training_samples": ref.ReferenceSamples, "aliases": ref.Aliases, "calibration": "inherited_candidate_weights_not_recalibrated"}
+		out["reference"] = map[string]any{"training_samples": ref.ReferenceSamples, "aliases": ref.Aliases, "calibration": uncalibratedReferenceCalibration}
 	}
 	if ctx.Err() != nil {
 		return out, ctx.Err()
@@ -1940,7 +1969,9 @@ func (s *Server) converse(ctx context.Context, t *Task, q Request, g gateway.Cli
 	var history []gateway.ConversationMessage
 	report := conversationReport{Turns: []convTurn{}}
 	prevTotal := 0
+	prevRead := 0
 	prevWrote := false
+	prevPromptCacheMiss := false
 	wroteBefore := false
 	readFields := false
 
@@ -1973,20 +2004,33 @@ func (s *Server) converse(ctx context.Context, t *Task, q Request, g gateway.Cli
 				// the gateway landed on an account with a different cache.
 				// Exempt retried turns from the upper-bound over-read check because
 				// attempt 1 already wrote this turn's prompt into the same cache.
-				if turn.Read*4 < prevTotal*3 || (!retried && prevWrote && turn.Read*4 > prevTotal*5) {
+				// For implicit paged KV-cache providers (reporting
+				// prompt_cache_hit_tokens + prompt_cache_miss_tokens, e.g. DeepSeek
+				// 512-token 3FS L2 blocks or Kimi 256-token blocks), hitting 100% of
+				// every full page (floor(prevTotal/page)*page) is valid even when
+				// small early prefixes place the page floor below 75%.
+				underRead := turn.Read*4 < prevTotal*3
+				if underRead && m.PromptCacheMissReported && prevPromptCacheMiss && cachecheck.IsPagedPromptCacheHit(turn.Read, prevRead, prevTotal) {
+					underRead = false
+				}
+				overRead := !retried && prevWrote && turn.Read*4 > prevTotal*5
+				if underRead || overRead {
 					turn.Dropped = true
 				}
 			} else if wroteBefore && turn.Read == 0 && turn.Write > 64 {
 				turn.Dropped = true
 			}
 			prevTotal = turn.Read + turn.Write
+			prevRead = turn.Read
 			prevWrote = turn.Write > 64
+			prevPromptCacheMiss = m.PromptCacheMissReported
 			if turn.Write > 64 {
 				wroteBefore = true
 			}
 			readFields = true
 		} else if usable && m.CacheWriteReported && turn.Write > 64 {
 			wroteBefore = true
+			prevPromptCacheMiss = m.PromptCacheMissReported
 		}
 		report.Turns = append(report.Turns, turn)
 	}
@@ -2646,10 +2690,11 @@ func buildTotalFor(v Verdict, model string, selected map[string]bool) integrity.
 				lowConfidence, _ := m["low_confidence"].(bool)
 				got := integrity.FingerprintFamily(family)
 				prob, _ := m["top_prob"].(float64)
-				// Only a numeric baseline that pins a different model outright may
-				// cost points. Close candidates and thin samples keep the section
-				// whole, so it never scores on guesswork.
-				confirmed := !lowConfidence && integrity.Confirmed(basis, prob) &&
+				// Only a jointly calibrated numeric baseline that pins a different model
+				// outright may cost points. Close candidates, thin samples, and
+				// uncalibrated single-provider local references keep the section whole,
+				// so it never scores on guesswork.
+				confirmed := !lowConfidence && !isUncalibratedRefMap(m) && integrity.Confirmed(basis, prob) &&
 					integrity.FingerprintState(model, family, top) != integrity.FingerprintMatch
 				if used >= 3 && got != "" && got != "unknown" {
 					if confirmed {
