@@ -619,11 +619,10 @@ func (s *Server) numericCore(ctx context.Context, g gateway.Client, q Request, e
 			if matched && snapshot.TopProb >= confidenceTarget {
 				break
 			}
-			// Keep sampling up to maxSamples when the top candidate does not
-			// match the claimed model until certainty reaches >= 0.999.
-			if !matched && snapshot.TopProb >= 0.999 {
-				break
-			}
+			// Never early-stop on a mismatched candidate before collecting up to
+			// maxSamples: calibKey caps calibration beta at n=3, so 3-sample
+			// variance can transiently cross 0.999 on genuine channels and
+			// falsely zero the fingerprint score.
 		}
 	}
 	a := fingerprint.Attribute(outs, bank)
@@ -1815,6 +1814,9 @@ func isHardDeadHostError(errText string) bool {
 		"server misbehaving",
 		"tls:",
 		"x509:",
+		"不允许访问本地、内网或保留地址",
+		"目标地址不可用于公网检测",
+		"redirect blocked",
 	} {
 		if strings.Contains(lower, kw) {
 			return true
