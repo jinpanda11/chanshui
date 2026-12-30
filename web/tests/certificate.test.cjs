@@ -285,21 +285,21 @@ function decodeAndVerifyQR(modules) {
 
 test("QR encoder produces valid ISO-18004 matrices with zero RS syndrome across Versions 1-10", () => {
   const cases = [
-    { label: "V1 short", text: "chanshui.dev", expectVersion: 1 },
-    { label: "V2 URL", text: "https://chanshui.dev/a", expectVersion: 2 },
-    { label: "V3 URL", text: "https://chanshui.dev/history?id=1234", expectVersion: 3 },
-    { label: "V4 URL", text: "https://chanshui.dev/history?id=0123456789abcdef0123456", expectVersion: 4 },
-    { label: "V5 exact 84-byte boundary", text: "https://chanshui.dev/history?id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&v=0123456789abcdef0", expectVersion: 5 },
+    { label: "V1 short", text: "chanshui.cc", expectVersion: 1 },
+    { label: "V2 URL", text: "https://chanshui.cc/a", expectVersion: 2 },
+    { label: "V3 URL", text: "https://chanshui.cc/history?id=1234", expectVersion: 3 },
+    { label: "V4 URL", text: "https://chanshui.cc/history?id=0123456789abcdef0123456", expectVersion: 4 },
+    { label: "V5 exact 84-byte boundary", text: "https://chanshui.cc/history?id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&v=0123456789abcdef0", expectVersion: 5 },
     {
       label: "V6 official 88-char verify URL",
-      text: "https://chanshui.dev/history?id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&verify=0123456789abcdef",
+      text: "https://chanshui.cc/history?id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&verify=0123456789abcdef",
       expectVersion: 6,
     },
-    { label: "V7 with 18-bit version info", text: "https://chanshui.dev/history?id=" + "b".repeat(80), expectVersion: 7 },
-    { label: "V8 asymmetric G1+G2 blocks", text: "https://chanshui.dev/history?id=" + "c".repeat(108), expectVersion: 8 },
-    { label: "V9 5-block interleaving", text: "https://chanshui.dev/history?id=" + "d".repeat(138), expectVersion: 9 },
+    { label: "V7 with 18-bit version info", text: "https://chanshui.cc/history?id=" + "b".repeat(80), expectVersion: 7 },
+    { label: "V8 asymmetric G1+G2 blocks", text: "https://chanshui.cc/history?id=" + "c".repeat(108), expectVersion: 8 },
+    { label: "V9 5-block interleaving", text: "https://chanshui.cc/history?id=" + "d".repeat(138), expectVersion: 9 },
     { label: "V10 max 213-byte capacity (16-bit len)", text: "x".repeat(213), expectVersion: 10 },
-    { label: "UTF-8 Chinese payload (48 bytes)", text: "https://chanshui.dev/history?tag=可达鸭验真", expectVersion: 4 },
+    { label: "UTF-8 Chinese payload (48 bytes)", text: "https://chanshui.cc/history?tag=可达鸭验真", expectVersion: 4 },
     { label: "Empty payload", text: "", expectVersion: 1 },
   ];
 
@@ -314,7 +314,7 @@ test("QR encoder produces valid ISO-18004 matrices with zero RS syndrome across 
   }
 
   // Determinism check
-  const url = "https://chanshui.dev/history?id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&verify=0123456789abcdef";
+  const url = "https://chanshui.cc/history?id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&verify=0123456789abcdef";
   assert.deepEqual(qr.encodeQR(url), qr.encodeQR(url));
 
   // Overflow beyond V10-M (213 bytes) throws cleanly
@@ -322,7 +322,7 @@ test("QR encoder produces valid ISO-18004 matrices with zero RS syndrome across 
 });
 
 test("renderQRSVG and drawQRToCanvas produce crisp output", () => {
-  const url = "https://chanshui.dev/history?id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&verify=0123456789abcdef";
+  const url = "https://chanshui.cc/history?id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&verify=0123456789abcdef";
   const svg = qr.renderQRSVG(url, 168);
   assert.match(svg, /^<svg[^>]*xmlns="http:\/\/www\.w3\.org\/2000\/svg"/);
   assert.match(svg, /viewBox="0 0 49 49"/);
@@ -381,9 +381,9 @@ function richClaudeV11Input() {
     cert: {
       cert_no: "CS-20261213-AAAAAAAA",
       sig: "0123456789abcdef",
-      verify_url: "https://chanshui.dev/history?id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&verify=0123456789abcdef",
+      verify_url: "https://chanshui.cc/history?id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&verify=0123456789abcdef",
       issued_at: "2026-12-13T01:00:00Z",
-      issuer: "chanshui.dev",
+      issuer: "chanshui.cc",
     },
     verdict: {
       protocol: "anthropic",

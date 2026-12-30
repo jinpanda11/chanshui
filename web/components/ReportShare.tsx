@@ -42,7 +42,7 @@ function currentDocumentAccent(): string | undefined {
 function fallbackVerifyUrl(id: string, cert?: CertMeta | null): string {
   if (cert?.verify_url) return cert.verify_url;
   const sig = cert?.sig ? `&verify=${encodeURIComponent(cert.sig)}` : "";
-  return `https://chanshui.dev/history?id=${encodeURIComponent(id)}${sig}`;
+  return `https://chanshui.cc/history?id=${encodeURIComponent(id)}${sig}`;
 }
 
 export default function ReportShare({
@@ -110,10 +110,10 @@ export default function ReportShare({
         : {
             cert_no: "",
             sig: "",
-            verify_url: `https://chanshui.dev/history?id=${encodeURIComponent(id)}`,
+            verify_url: `https://chanshui.cc/history?id=${encodeURIComponent(id)}`,
             issued_at: createdAt,
             expires_at: expiresAt,
-            issuer: "chanshui.dev",
+            issuer: "chanshui.cc",
           };
       return {
         reportId: id,
@@ -249,10 +249,10 @@ export default function ReportShare({
   }
 
   async function handleCopyBadgeSVG() {
-    const origin = typeof window !== "undefined" ? window.location.origin : "https://chanshui.dev";
+    const origin = typeof window !== "undefined" ? window.location.origin : "https://chanshui.cc";
     const rel = reportBadgeURL(id);
     const badgeAbs = rel.startsWith("http") ? rel : `${origin}${rel}`;
-    const snippet = `[![chanshui.dev](${badgeAbs})](${verifyUrl})`;
+    const snippet = `[![chanshui.cc](${badgeAbs})](${verifyUrl})`;
     try {
       await navigator.clipboard.writeText(snippet);
       flashStatus(tr("验真徽章 SVG Markdown 已复制"), "badge");
@@ -509,7 +509,7 @@ export default function ReportShare({
                   <span>{tr("实时验真徽章")}</span>
                   <img
                     src={badgeSrc}
-                    alt="chanshui.dev badge"
+                    alt="chanshui.cc badge"
                     className="cert-badge-preview"
                     height={20}
                   />

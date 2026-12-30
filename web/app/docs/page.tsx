@@ -24,7 +24,7 @@ type PublicCountState =
   | { status: "ready"; value: number }
   | { status: "error" };
 
-const DEFAULT_ORIGIN = "https://chanshui.dev";
+const DEFAULT_ORIGIN = "https://chanshui.cc";
 
 const PRESETS: { id: PresetId; label: string; sections: "all" | string[]; preset?: "fast" | "standard" | "deep" }[] = [
   { id: "fast", label: "极速验真", sections: ["fingerprint", "injection", "tools", "thinking", "deepseek_official", "kimi_kvv", "gpt_official"], preset: "fast" },
@@ -346,10 +346,10 @@ const items: Item[] = [
   "cert": {
     "cert_no": "CS-20261213-B6C1D0E2",
     "sig": "0123456789abcdef",
-    "verify_url": "https://chanshui.dev/history?id=b6c1d0e29f4a4780a1b2c3d4e5f60718&verify=0123456789abcdef",
+    "verify_url": "https://chanshui.cc/history?id=b6c1d0e29f4a4780a1b2c3d4e5f60718&verify=0123456789abcdef",
     "issued_at": "2026-12-13T12:00:00Z",
     "expires_at": 1798804800,
-    "issuer": "chanshui.dev"
+    "issuer": "chanshui.cc"
   },
   "probes": [
     { "id": "fingerprint", "name": "模型指纹归因", "status": "done", "ms": 3120 },
@@ -416,7 +416,7 @@ const items: Item[] = [
   "verified": true,
   "tampered": false,
   "superseded": true,
-  "issuer": "chanshui.dev",
+  "issuer": "chanshui.cc",
   "cert_no": "CS-20261213-B6C1D0E2",
   "report_id": "b6c1d0e29f4a4780a1b2c3d4e5f60718",
   "model": "claude-sonnet-5",
@@ -429,7 +429,7 @@ const items: Item[] = [
   "issued_at": "2026-12-13T12:00:00Z",
   "expires_at": 1798804800,
   "sig": "0123456789abcdef",
-  "verify_url": "https://chanshui.dev/history?id=b6c1d0e29f4a4780a1b2c3d4e5f60718&verify=0123456789abcdef"
+  "verify_url": "https://chanshui.cc/history?id=b6c1d0e29f4a4780a1b2c3d4e5f60718&verify=0123456789abcdef"
 }`,
         fields: [
           { name: "verified", type: "boolean", required: true, note: "签名是否与官方服务端记录一致" },
@@ -474,7 +474,7 @@ const items: Item[] = [
         code: "200",
         title: "SVG 徽章",
         note: "返回 Content-Type: image/svg+xml，可直接用于 Markdown 图片链接",
-        example: `<svg xmlns="http://www.w3.org/2000/svg" width="248" height="20" role="img" aria-label="chanshui.dev: claude-sonnet-5 96/100">...</svg>`,
+        example: `<svg xmlns="http://www.w3.org/2000/svg" width="248" height="20" role="img" aria-label="chanshui.cc: claude-sonnet-5 96/100">...</svg>`,
         fields: [
           { name: "Content-Type", type: "header", required: true, note: "image/svg+xml; charset=utf-8" },
           { name: "Cache-Control", type: "header", required: true, note: "public, max-age=300" },

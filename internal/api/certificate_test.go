@@ -84,10 +84,10 @@ func TestCertificateVerifyAndBadgeEndpointsAndBlueGreenParity(t *testing.T) {
 	if err := json.Unmarshal(repW.Body.Bytes(), &rep); err != nil {
 		t.Fatal(err)
 	}
-	if rep.Cert == nil || rep.Cert.CertNo != "CS-20261213-01234567" || len(rep.Cert.Sig) != 16 || rep.Cert.Issuer != "chanshui.dev" {
+	if rep.Cert == nil || rep.Cert.CertNo != "CS-20261213-01234567" || len(rep.Cert.Sig) != 16 || rep.Cert.Issuer != "chanshui.cc" {
 		t.Fatalf("unexpected cert metadata: %+v", rep.Cert)
 	}
-	wantVerifyURL := "https://chanshui.dev/history?id=" + id + "&verify=" + rep.Cert.Sig
+	wantVerifyURL := "https://chanshui.cc/history?id=" + id + "&verify=" + rep.Cert.Sig
 	if rep.Cert.VerifyURL != wantVerifyURL {
 		t.Fatalf("verify_url = %q, want %q", rep.Cert.VerifyURL, wantVerifyURL)
 	}
@@ -141,7 +141,7 @@ func TestCertificateVerifyAndBadgeEndpointsAndBlueGreenParity(t *testing.T) {
 	if cc := badgeW.Header().Get("Cache-Control"); cc != "public, max-age=300" {
 		t.Fatalf("Cache-Control = %q", cc)
 	}
-	if !strings.Contains(badgeW.Body.String(), "chanshui.dev") || !strings.Contains(badgeW.Body.String(), "claude-opus-5-5 · 96/100") {
+	if !strings.Contains(badgeW.Body.String(), "chanshui.cc") || !strings.Contains(badgeW.Body.String(), "claude-opus-5-5 · 96/100") {
 		t.Fatalf("badge content unexpected: %s", badgeW.Body.String())
 	}
 

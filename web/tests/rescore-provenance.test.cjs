@@ -51,7 +51,7 @@ const supersededResponse = {
   verified: true,
   tampered: false,
   superseded: true,
-  issuer: "chanshui.dev",
+  issuer: "chanshui.cc",
   cert_no: "CS-20261213-B6C1D0E2",
   report_id: "b6c1d0e29f4a4780a1b2c3d4e5f60718",
   score: 41,

@@ -4,7 +4,7 @@
 
 一个可自托管的模型中转站审计工具。填入网关地址、API Key 和模型名，提交一次检测，得到一份带证据链的报告。Go 服务端 + Next.js 静态前端 + SQLite，单机即可运行。
 
-示例部署：<https://chanshui.dev>（不依赖该站点即可自托管）
+示例部署：<https://chanshui.cc>（不依赖该站点即可自托管）
 
 源码：<https://github.com/kiss-kedaya/chanshui>
 

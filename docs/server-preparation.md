@@ -1,6 +1,6 @@
 # 服务端准备与运行约定
 
-本文件同时用于本地运行和 `chanshui.dev` 新机部署。生产部署使用独立 systemd 服务和 nginx 反代，数据目录必须单独持久化；不要与同机其他服务共用端口或数据库。
+本文件同时用于本地运行和 `chanshui.cc` 新机部署。生产部署使用独立 systemd 服务和 nginx 反代，数据目录必须单独持久化；不要与同机其他服务共用端口或数据库。
 
 示例部署：`<YOUR_DOMAIN>` → `<YOUR_SERVER_IP>`（Cloudflare 或其它入口）→ nginx 443 → `127.0.0.1:8770`；systemd 单元为 `chanshui.service`，数据目录为 `/opt/chanshui-data`。源站不要直接暴露 8770。
 升级按 `docs/deploy/rolling-upgrade.md` 的双实例 + nginx 切流；只有无法启动第二实例时才用单实例排空兜底。

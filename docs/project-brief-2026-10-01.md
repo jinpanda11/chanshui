@@ -1,6 +1,6 @@
 # 「掺水？」项目需求原文汇总（供转交下个 Agent）
 
-> 本文为旧会话需求档案；实现、测试与部署状态以当前代码、`docs/server-preparation.md` 和 `docs/local-verification-2026-10-01.md` 为准。当前已完成 `chanshui.dev` 新机部署。
+> 本文为旧会话需求档案；实现、测试与部署状态以当前代码、`docs/server-preparation.md` 和 `docs/local-verification-2026-10-01.md` 为准。当前已完成 `chanshui.cc` 新机部署。
 > 以下是老板在 2026-10-01 会话里对本项目说过的所有要求，按主题整理，原话口径保留。
 
 ## 项目定位

@@ -20,7 +20,7 @@ import (
 
 const (
 	certHMACStateKey = "cert_hmac_secret_v1"
-	certIssuer       = "chanshui.dev"
+	certIssuer       = "chanshui.cc"
 )
 
 // CertMeta carries cryptographic provenance metadata attached to completed

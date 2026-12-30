@@ -302,7 +302,7 @@ export default function ScoreHero({
       createdAt,
       verdict,
       fp,
-      cert: cert ?? (reportId ? { cert_no: "", sig: "", verify_url: `https://chanshui.dev/history?id=${encodeURIComponent(reportId)}`, issued_at: createdAt, issuer: "chanshui.dev" } : undefined),
+      cert: cert ?? (reportId ? { cert_no: "", sig: "", verify_url: `https://chanshui.cc/history?id=${encodeURIComponent(reportId)}`, issued_at: createdAt, issuer: "chanshui.cc" } : undefined),
       siteAlias: siteAlias?.trim() || undefined,
       theme,
       accent,

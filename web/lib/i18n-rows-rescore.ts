@@ -3,12 +3,12 @@
 // i18n-rows-*.ts files and merged in i18n-rows.ts.
 export const rescoreRows: [string, string, string, string, string, string][] = [
   [
-    "chanshui.dev 原始签发证书 · 报告已按新规则重评",
-    "Original chanshui.dev certificate · Report rescored under new rules",
-    "chanshui.dev 原始簽發證書 · 報告已按新規則重評",
-    "chanshui.dev 発行の正規証書 · 新ルールで再評価済み",
-    "chanshui.dev 원본 발급 인증서 · 새 규칙으로 재평가됨",
-    "Оригинальный сертификат chanshui.dev · Отчёт переоценён по новым правилам",
+    "chanshui.cc 原始签发证书 · 报告已按新规则重评",
+    "Original chanshui.cc certificate · Report rescored under new rules",
+    "chanshui.cc 原始簽發證書 · 報告已按新規則重評",
+    "chanshui.cc 発行の正規証書 · 新ルールで再評価済み",
+    "chanshui.cc 원본 발급 인증서 · 새 규칙으로 재평가됨",
+    "Оригинальный сертификат chanshui.cc · Отчёт переоценён по новым правилам",
   ],
   [
     "证书为本站原始签发（原 {old} 分）；该报告已按 {date} 新检测规则重评为 {new} 分",

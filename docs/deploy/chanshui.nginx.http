@@ -1,7 +1,7 @@
 server {
     listen 80;
     listen [::]:80;
-    server_name chanshui.dev;
+    server_name chanshui.cc;
 
     location ^~ /.well-known/acme-challenge/ {
         root /var/www/chanshui-acme;
@@ -19,7 +19,7 @@ server {
 server {
     listen 443 ssl;
     listen [::]:443 ssl;
-    server_name chanshui.dev;
+    server_name chanshui.cc;
 
     # Cloudflare terminates the public certificate; this existing origin
     # certificate keeps the Cloudflare-to-origin hop encrypted.

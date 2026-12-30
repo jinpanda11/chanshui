@@ -3,4 +3,4 @@ Allow: /
 Disallow: /admin
 Disallow: /api/
 
-Sitemap: https://chanshui.dev/sitemap.xml
+Sitemap: https://chanshui.cc/sitemap.xml

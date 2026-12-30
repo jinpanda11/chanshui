@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-// Entry describes one confirmed site that actively cheats against chanshui.dev
+// Entry describes one confirmed site that actively cheats against chanshui.cc
 // probes (local replay, forged signatures, static fingerprint tables, or
 // selective hijacking). Any detection request targeting a matching domain or
 // its subdomains is short-circuited to 0 score without sending upstream traffic.

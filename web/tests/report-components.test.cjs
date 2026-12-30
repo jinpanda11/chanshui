@@ -708,7 +708,7 @@ test("ReportShare renders Certificate PNG export controls, alias pill, provenanc
       cert: {
         cert_no: "CS-20261213-A1A1A1A1",
         sig: "0123456789abcdef",
-        verify_url: "https://chanshui.dev/history?id=" + "a1".repeat(16) + "&verify=0123456789abcdef",
+        verify_url: "https://chanshui.cc/history?id=" + "a1".repeat(16) + "&verify=0123456789abcdef",
       },
       siteAlias: "Relay-Main",
       onSiteAliasChange: () => {},
